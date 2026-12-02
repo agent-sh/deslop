@@ -89,7 +89,7 @@ function imports(file, node, add, prefix = []) {
 }
 
 function scopeOf(unit, id, parent = null) {
-  return { kind: 'module', unit, id, parent, types: new Map(), values: new Map(), macros: new Map(), imports: new Map(), globs: [] };
+  return { kind: 'module', unit, id, parent, types: new Map(), values: new Map(), macros: new Map(parent?.macros), imports: new Map(), globs: [] };
 }
 
 function lookup(scope, name, namespace, visiting) {
@@ -155,7 +155,7 @@ function declaredType(file, node, scope, owner, resolveName = (parts) => resolve
 }
 
 function functionItem(file, node, scope) {
-  return { file, scope, name: text(file, node.getChild('BoundIdentifier')), params: node.getChild('ParamList'),
+  return { file, scope, macros: scope.macros, name: text(file, node.getChild('BoundIdentifier')), params: node.getChild('ParamList'),
     body: node.getChild('Block'), returns: node.getChild('->')?.nextSibling, async: Boolean(node.getChild('async')),
     calls: new Set(), uses: new Set() };
 }
@@ -224,7 +224,7 @@ function collect(list, file, scope, dir, pending, owner = null) {
     } else if (node.name === 'UseDeclaration') {
       imports(file, node, (name, parts) => name === '*' ? scope.globs.push(parts) : scope.imports.set(name, parts));
     } else if (node.name === 'MacroDefinition') {
-      scope.macros.set(text(file, node.getChild('Identifier')), macroDefinition(node));
+      scope.macros = new Map(scope.macros).set(text(file, node.getChild('Identifier')), macroDefinition(node));
     } else if (node.name === 'MacroInvocation') {
       const wrapper = names(file, node.firstChild).join('::');
       if (['proptest', 'proptest::proptest', 'cfg_if', 'cfg_if::cfg_if', 'paste', 'paste::paste'].includes(wrapper)

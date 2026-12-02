@@ -734,6 +734,9 @@ impl Sink { pub fn for_each<F: FnMut(())>(&self, _visit: F) {} }
       ['pretty_alias', 'pretty_eq!(2, 3);'],
       ['unknown_assert_macro', 'external_checks::assert_ok!(read());', 'review'],
       ['match_subject', 'let _ = matches!(read().unwrap(), 1);'],
+      ['match_generic_subject', 'let _ = matches!(generic::<u8, u16>().unwrap(), 7);'],
+      ['match_guard_not_reached', 'let _ = matches!(1, 2 if matches!(read().unwrap(), 1));', 'high'],
+      ['match_guard_reached', 'let _ = matches!(2, 2 if matches!(read().unwrap(), 1));'],
       ['match_plain', 'let _ = matches!(1, 1);', 'high'],
       ['write_argument', 'let _ = write!(sink, "{}", read().unwrap());'],
       ['tokens_not_evaluated', 'let _ = stringify!(read().unwrap());', 'high'],
@@ -748,6 +751,9 @@ impl Sink { pub fn for_each<F: FnMut(())>(&self, _visit: F) {} }
       if (severity) expected.push([lines.length + 1, severity]);
       lines.push(asyncTest ? '#[tokio::test]' : '#[test]', `${asyncTest ? 'async ' : ''}fn ${name}() { ${body} }`);
     }
+    lines.push('#[test]', 'fn before_shadow() { assert!(false); }', 'macro_rules! assert { ($($t:tt)*) => { () }; }');
+    expected.push([lines.length + 1, 'high']);
+    lines.push('#[test]', 'fn after_shadow() { assert!(false); }');
     const root = repo({
       'Cargo.toml': '[package]\nname = "callbacks"\nversion = "0.1.0"\nedition = "2021"\n',
       'src/lib.rs': [

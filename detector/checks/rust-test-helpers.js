@@ -82,7 +82,16 @@ function patternTruth(file, node, subject) {
   if (node?.name === 'LiteralPattern' && node.firstChild?.name === 'Boolean' && subject?.kind === 'bool') {
     return subject.truth === (text(file, node.firstChild) === 'true');
   }
+  if (node?.name === 'LiteralPattern' && node.firstChild?.name === 'Integer' && subject?.kind === 'integer') {
+    const expected = integerValue(text(file, node.firstChild));
+    if (expected !== null) return subject.number === expected;
+  }
   return undefined;
+}
+
+function integerValue(literal) {
+  const number = literal.replace(/_/g, '').replace(/(?:u|i)(?:8|16|32|64|128|size)$/, '');
+  try { return BigInt(number); } catch { return null; }
 }
 
 function commonOutcome(outcomes) {
@@ -117,6 +126,9 @@ function analyze(fn, useParameter, onUse) {
       if (table.has(parts[0])) return next(table.get(parts[0]));
     }
     if (parts[0] === 'Self' && fn.owner) return next(fn.owner);
+    if (namespace === 'macros' && parts.length === 1 && scope.macros.has(parts[0])) {
+      return fn.macros.get(parts[0]) || resolve({ ...scope, macros: fn.macros }, parts, namespace);
+    }
     const symbol = resolve(scope, parts, namespace);
     if (symbol || namespace !== 'values' || scope[space].has(parts[0]) || scope.imports.has(parts[0])) return symbol;
     const tag = parts.at(-1), qualified = parts.filter(Boolean).join('::');
@@ -207,6 +219,7 @@ function analyze(fn, useParameter, onUse) {
     for (const item of statements) {
       if (item.name === 'FunctionItem') {
         const local = functionItem(file, item, scope);
+        local.macros = fn.macros;
         local.env = onlyItems(declarations);
         register(local, declarations.bindings); // Rust items are visible throughout their declaring block.
       } else if (item.name === 'UseDeclaration') {
@@ -264,9 +277,13 @@ function analyze(fn, useParameter, onUse) {
     if (!tokens) return null;
     const inner = file.source.slice(tokens.from + 1, tokens.to - 1);
     function evaluated(sourceText, local = env) {
-      const source = sourceFile(file.name, `fn _m() { let _ = ${sourceText}; }`);
-      const parsed = source.tree.getChild('FunctionItem')?.getChild('Block')?.getChild('LetDeclaration')?.getChild('=')?.nextSibling;
-      return value(parsed, local, source);
+      const parsed = parsedExpression(sourceText);
+      return value(parsed.node, local, parsed.file);
+    }
+    function parsedExpression(sourceText) {
+      const parsed = sourceFile(file.name, `fn _m() { let _ = ${sourceText}; }`);
+      const node = parsed.tree.getChild('FunctionItem')?.getChild('Block')?.getChild('LetDeclaration')?.getChild('=')?.nextSibling;
+      return { file: parsed, node };
     }
     if (symbol?.kind === 'join-macro') {
       const joined = evaluated(`(${inner.replace(/^\s*biased\s*;/, '')})`);
@@ -298,10 +315,16 @@ function analyze(fn, useParameter, onUse) {
     if (standard && pathLength <= 2) {
       if (name === 'matches') {
         const parts = children(tokens).slice(1, -1);
-        const comma = parts.find((part) => part.name === ',');
-        if (comma) evaluated(file.source.slice(tokens.from + 1, comma.from));
-        const guard = parts.find((part) => text(file, part) === 'if' && comma && part.from > comma.to);
-        if (guard) possible(() => evaluated(file.source.slice(guard.to, tokens.to - 1).replace(/,\s*$/, '')));
+        for (const comma of parts.filter((part) => part.name === ',')) {
+          const subject = file.source.slice(tokens.from + 1, comma.from);
+          const pat = file.source.slice(comma.to, tokens.to - 1).replace(/,\s*$/, '');
+          const parsed = parsedExpression(`match ${subject} { ${pat} => true, _ => false }`);
+          const cursor = parsed.file.tree.cursor();
+          let valid = true;
+          do { if (cursor.type.isError) { valid = false; break; } } while (cursor.next());
+          if (valid) return value(parsed.node, env, parsed.file);
+        }
+        evidence.needsReview = true;
         return null;
       }
       if (['vec', 'dbg', 'format', 'format_args', 'print', 'println', 'eprint', 'eprintln', 'write', 'writeln'].includes(name)) {
@@ -364,6 +387,10 @@ function analyze(fn, useParameter, onUse) {
     const parts = children(node), expressions = () => parts.filter(expr);
     switch (node.name) {
       case 'Boolean': return boolean(text(file, node) === 'true');
+      case 'Integer': {
+        const number = integerValue(text(file, node));
+        return number === null ? null : { kind: 'integer', number };
+      }
       case 'GenericFunction': return value(node.firstChild, env, file);
       case 'Block': return block(node, env, file, expected);
       case 'UnsafeBlock': case 'ConstBlock': return value(node.getChild('Block'), env, file, expected);
@@ -466,7 +493,9 @@ function analyze(fn, useParameter, onUse) {
           const inner = frame(env), pat = children(arm).find(pattern), fits = patternTruth(file, pat, subject);
           if (fits === false) continue;
           bind(file, pat, subject, inner);
-          const guard = arm.getChild('Guard'), accepted = guard ? value(children(guard).find(expr), inner, file) : TRUE;
+          const guard = arm.getChild('Guard');
+          const checkGuard = () => value(children(guard).find(expr), inner, file);
+          const accepted = !guard ? TRUE : fits === true ? checkGuard() : possible(checkGuard);
           if (accepted === FALSE) continue;
           const branch = () => value(arm.getChild('=>')?.nextSibling, inner, file, expected);
           results.push(fits === true && accepted === TRUE ? branch() : possible(branch));
