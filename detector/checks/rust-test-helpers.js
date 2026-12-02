@@ -10,6 +10,18 @@ const exits = (v) => v === RETURN || v?.kind === 'break' || v?.kind === 'continu
 const deferred = (v) => ['closure', 'future', 'function', 'argument'].includes(v?.kind);
 const TRUE = { kind: 'bool', truth: true }, FALSE = { kind: 'bool', truth: false };
 const boolean = (b) => b ? TRUE : FALSE;
+// A callback use can depend on a boolean parameter. Substitute that parameter
+// at the caller. Branches whose condition cannot be recovered stay under review.
+const UNKNOWN_GUARD = { kind: 'unknown-guard' };
+function callbackGuard(value, truth) {
+  if (value?.kind === 'argument') return { index: value.index, truth };
+  if (value?.kind === 'predicate') return { index: value.index, truth: value.truth === truth };
+  return UNKNOWN_GUARD;
+}
+function bothGuards(a, b) {
+  if (!a || !b) return a || b;
+  return a.index !== undefined && a.index === b.index && a.truth === b.truth ? a : UNKNOWN_GUARD;
+}
 const variants = new Set(['Some', 'None', 'Ok', 'Err']);
 const THREAD_SCOPE = { kind: 'scope-handle' };
 const expr = (n) => isName(n) || /(?:Expression|Block)$/.test(n.name) ||
@@ -87,13 +99,14 @@ function loopExit(result, node, file) {
 
 function analyze(fn, useParameter, onUse) {
   const scope = fn.scope;
-  let uncertain = 0, evidence = fn;
-  function possible(action, credit = true) {
-    const prior = evidence;
+  let uncertain = 0, evidence = fn, callbackCondition = null;
+  function possible(action, credit = true, condition = UNKNOWN_GUARD) {
+    const prior = evidence, previous = callbackCondition;
     if (!credit) evidence = { calls: new Set() };
+    callbackCondition = bothGuards(previous, condition);
     uncertain++;
     try { return action(); }
-    finally { uncertain--; evidence = prior; }
+    finally { uncertain--; evidence = prior; callbackCondition = previous; }
   }
   function binding(parts, env, namespace = 'values') {
     if (!parts.length) return null;
@@ -128,23 +141,34 @@ function analyze(fn, useParameter, onUse) {
     if (evidence === fn && args.some(deferred)) {
       // The callee may be analyzed later. Preserve the argument's bindings at this call site.
       const captured = args.map((v) => v?.env ? { ...v, env: capture(v.env) } : v);
-      onUse(callee, (op, index) => possible(() => {
+      const atCall = callbackCondition;
+      onUse(callee, (op, index, guard) => {
         const arg = captured[index];
-        if (op === 'unverified') unverified(arg);
+        let atUse = guard;
+        if (guard && guard !== UNKNOWN_GUARD) {
+          const supplied = captured[guard.index];
+          if (supplied?.kind === 'bool') {
+            if (supplied.truth !== guard.truth) return;
+            atUse = null;
+          } else atUse = callbackGuard(supplied, guard.truth);
+        }
+        const condition = bothGuards(atCall, atUse);
+        if (arg?.kind === 'argument') useParameter(fn, op, arg.index, condition);
+        else if (op === 'unverified' || condition) unverified(arg);
         else if (op === 'await') resume(arg);
         else call(arg, []);
-      }));
+      });
     }
     return resultType(callee);
   }
   function unverified(arg) {
     if (arg?.kind === 'argument') {
-      if (evidence === fn) useParameter(fn, 'unverified', arg.index);
+      if (evidence === fn) useParameter(fn, 'unverified', arg.index, callbackCondition);
     } else if (deferred(arg)) evidence.needsReview = true;
   }
   function resume(future) {
     if (future?.kind === 'argument') {
-      if (evidence === fn) useParameter(fn, 'await', future.index);
+      if (evidence === fn) useParameter(fn, 'await', future.index, callbackCondition);
       return null;
     }
     if (future?.kind !== 'future') return null;
@@ -154,7 +178,7 @@ function analyze(fn, useParameter, onUse) {
   }
   function call(callee, args) {
     if (callee?.kind === 'argument') {
-      if (evidence === fn) useParameter(fn, 'call', callee.index);
+      if (evidence === fn) useParameter(fn, 'call', callee.index, callbackCondition);
       return null;
     }
     if (!callee) { args.forEach(unverified); return null; }
@@ -366,7 +390,10 @@ function analyze(fn, useParameter, onUse) {
       case 'UnaryExpression': {
         const operand = value(expressions()[0], env, file);
         if (exits(operand)) return operand;
-        return text(file, node.firstChild) === '!' && operand?.kind === 'bool' ? boolean(!operand.truth) : null;
+        if (text(file, node.firstChild) !== '!') return null;
+        if (operand?.kind === 'bool') return boolean(!operand.truth);
+        const inverted = callbackGuard(operand, false);
+        return inverted === UNKNOWN_GUARD ? null : { kind: 'predicate', ...inverted };
       }
       case 'BinaryExpression': {
         const [left, right] = expressions(), lhs = value(left, env, file);
@@ -437,7 +464,7 @@ function analyze(fn, useParameter, onUse) {
         const test = condition(node.getChild('while')?.nextSibling || node.getChild('if')?.nextSibling, env, file);
         if (exits(test.result)) return test.result;
         const branch = () => value(node.getChild('Block'), test.env, file, expected);
-        const body = test.result === FALSE ? null : test.result === TRUE ? branch() : possible(branch);
+        const body = test.result === FALSE ? null : test.result === TRUE ? branch() : possible(branch, true, callbackGuard(test.result, true));
         if (node.name === 'WhileExpression') {
           if (test.result !== TRUE) return null;
           const result = loopExit(body, node, file);
@@ -445,7 +472,7 @@ function analyze(fn, useParameter, onUse) {
         }
         if (test.result === TRUE) return body;
         const alternative = () => value(node.getChild('else')?.nextSibling, env, file, expected);
-        const other = test.result === FALSE ? alternative() : possible(alternative);
+        const other = test.result === FALSE ? alternative() : possible(alternative, true, callbackGuard(test.result, false));
         return test.result === FALSE ? other : commonOutcome([body, other]);
       }
       case 'LoopExpression': {
@@ -478,15 +505,16 @@ function analyze(fn, useParameter, onUse) {
 function prove(unit) {
   const queue = [];
   const listeners = new Map(), actions = [];
-  function useParameter(fn, op, index) {
-    const key = `${op}:${index}`, group = fn.group;
+  function useParameter(fn, op, index, guard) {
+    const condition = guard === UNKNOWN_GUARD ? '?' : guard ? `${guard.index}=${guard.truth}` : '';
+    const key = `${op}:${index}:${condition}`, group = fn.group;
     fn.uses.add(key);
     if (group.uses.has(key) || !group.defs.every((d) => d.uses.has(key))) return;
-    group.uses.set(key, { op, index });
-    for (const apply of listeners.get(group) || []) actions.push(() => apply(op, index));
+    group.uses.set(key, { op, index, guard });
+    for (const apply of listeners.get(group) || []) actions.push(() => apply(op, index, guard));
   }
   function onUse(group, apply) {
-    for (const { op, index } of group.uses.values()) actions.push(() => apply(op, index));
+    for (const { op, index, guard } of group.uses.values()) actions.push(() => apply(op, index, guard));
     if (group.unit !== unit) return; // the library summary is already complete
     if (!listeners.has(group)) listeners.set(group, []);
     listeners.get(group).push(apply);
