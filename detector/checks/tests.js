@@ -83,7 +83,13 @@ module.exports = {
           if (l === 'rust') {
             while (start < lines.length && !/\bfn\s+\w+/.test(lines[start])) start++;
             if (/#\[should_panic/.test(lines.slice(i, start + 1).join('\n'))) continue;
-            if (rustHelper(f.path, start + 1)) continue;
+            const result = rustHelper(f.path, start + 1);
+            if (result === true) continue;
+            if (result === null) {
+              items.push({ check: 'test-cannot-fail', severity: 'review', file: f.path, line: i + 1, excerpt: lines[i].trim().slice(0, 160),
+                message: 'could not resolve this Rust test body; check the generated test for an assertion' });
+              continue;
+            }
           } else {
             const b = body(lines, start, l);
             if (ASSERT[l].test(b.split('\n').slice(l === 'py' ? 0 : 1).join('\n'))) continue;

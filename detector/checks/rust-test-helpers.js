@@ -5,13 +5,23 @@ const { children, text, names, isName, isType, imports, member, resolve, declare
 
 const ASSERT = /^(?:assert(?:_eq|_ne)?|debug_assert(?:_eq|_ne)?|panic|unreachable)$/;
 const CHECKER = /^(?:check|verify|expect|assert|ensure|validate|fail)/i;
-const EAGER = new Set(['BinaryExpression', 'UnaryExpression', 'CastExpression', 'AssignmentExpression', 'CompoundAssignmentExpression', 'IndexExpression']);
-const EXIT = { kind: 'exit' };
+const EAGER = new Set(['CastExpression', 'IndexExpression']);
+const RETURN = { kind: 'return' }, BREAK = { kind: 'break' }, CONTINUE = { kind: 'continue' }, HALT = { kind: 'halt' };
+const exits = (v) => v === RETURN || v === BREAK || v === CONTINUE || v === HALT;
+const TRUE = { kind: 'bool', truth: true }, FALSE = { kind: 'bool', truth: false };
+const boolean = (b) => b ? TRUE : FALSE;
+const variants = new Set(['Some', 'None', 'Ok', 'Err']);
+const THREAD_SCOPE = { kind: 'scope-handle' };
 const expr = (n) => isName(n) || /(?:Expression|Block)$/.test(n.name) ||
   ['MacroInvocation', 'GenericFunction', 'Boolean', 'Integer', 'String', 'RawString', 'ScopedIdentifier', 'FieldInitializer'].includes(n.name);
 const pattern = (n) => n?.name === 'BoundIdentifier' || n?.name === '_' || n?.name?.endsWith('Pattern');
 
-function frame(outer, bindings = new Map(), itemFrame = false) { return { outer, bindings, itemFrame }; }
+function frame(outer, bindings = new Map(), itemFrame = false, types = new Map(), macros = new Map()) {
+  return { outer, bindings, itemFrame, types, macros };
+}
+function capture(env) {
+  return env ? frame(capture(env.outer), env.itemFrame ? env.bindings : new Map(env.bindings), env.itemFrame, env.types, env.macros) : null;
+}
 
 function fieldType(type, name) {
   const field = type?.fields?.get(name);
@@ -40,44 +50,117 @@ function bind(file, node, val, env) {
 function onlyItems(env) {
   if (!env) return null;
   const outer = onlyItems(env.outer);
-  return env.itemFrame ? frame(outer, env.bindings, true) : outer;
+  return env.itemFrame ? frame(outer, env.bindings, true, env.types, env.macros) : outer;
 }
 
-function analyze(fn) {
-  const scope = fn.scope;
-  function binding(parts, env) {
-    if (!parts.length) return null;
-    for (let at = env; at; at = at.outer) {
-      if (!at.bindings.has(parts[0])) continue;
-      return parts.slice(1).reduce((sym, name) => member(sym, name), at.bindings.get(parts[0]));
-    }
-    if (parts[0] === 'Self' && fn.owner) return parts.slice(1).reduce((sym, name) => member(sym, name), fn.owner);
-    return resolve(scope, parts);
+function patternTruth(file, node, subject) {
+  if (node?.name === '_') return true;
+  if (node?.name === 'BoundIdentifier') {
+    const name = text(file, node);
+    return subject?.kind === 'variant' && variants.has(name) ? subject.tag === name : true;
   }
-  function params(file, list, env, args) {
+  if (node?.name === 'TuplePattern' && subject?.kind === 'variant') {
+    const type = children(node).find(isType), tag = type && names(file, type).at(-1);
+    if (tag && variants.has(tag)) {
+      if (tag !== subject.tag) return false;
+      const parts = children(node).filter(pattern).map((p, i) => patternTruth(file, p, subject.elements[i]));
+      return parts.includes(false) ? false : parts.every((p) => p === true) ? true : undefined;
+    }
+  }
+  if (node?.name === 'LiteralPattern' && node.firstChild?.name === 'Boolean' && subject?.kind === 'bool') {
+    return subject.truth === (text(file, node.firstChild) === 'true');
+  }
+  return undefined;
+}
+
+function commonOutcome(outcomes) {
+  if (!outcomes.length) return null;
+  if (outcomes.every((v) => v === outcomes[0])) return outcomes[0];
+  return outcomes.every(exits) ? HALT : null;
+}
+
+function analyze(fn, useParameter, onUse) {
+  const scope = fn.scope;
+  let uncertain = 0, evidence = fn;
+  function possible(action, credit = true) {
+    const prior = evidence;
+    if (!credit) evidence = { calls: new Set() };
+    uncertain++;
+    try { return action(); }
+    finally { uncertain--; evidence = prior; }
+  }
+  function binding(parts, env, namespace = 'values') {
+    if (!parts.length) return null;
+    const space = parts.length > 1 ? 'types' : namespace;
+    const next = (symbol) => parts.slice(1).reduce((sym, name, i) => member(sym, name, i === parts.length - 2 ? namespace : 'types'), symbol);
+    for (let at = env; at; at = at.outer) {
+      const table = space === 'values' ? at.bindings : at[space];
+      if (table.has(parts[0])) return next(table.get(parts[0]));
+    }
+    if (parts[0] === 'Self' && fn.owner) return next(fn.owner);
+    const symbol = resolve(scope, parts, namespace);
+    if (symbol || namespace !== 'values' || scope[space].has(parts[0]) || scope.imports.has(parts[0])) return symbol;
+    const tag = parts.at(-1), qualified = parts.filter(Boolean).join('::');
+    const family = tag === 'Some' || tag === 'None' ? 'option::Option' : 'result::Result';
+    if (variants.has(tag) && [tag, `${family.split('::')[1]}::${tag}`, `std::${family}::${tag}`, `core::${family}::${tag}`].includes(qualified)) {
+      return tag === 'None' ? { kind: 'variant', tag, elements: [] } : { kind: 'constructor', tag };
+    }
+    return null;
+  }
+  function params(file, list, env, args, definition = false) {
     for (const [i, p] of (list?.getChildren('Parameter') || []).entries()) {
       const type = p.getChild(':')?.nextSibling;
-      bind(file, children(p).find(pattern), type ? declaredType(file, type, scope, fn.owner) : args[i], env);
+      const declared = type ? localType(file, type, env) : null;
+      bind(file, children(p).find(pattern), declared || args[i] || (definition ? { kind: 'argument', index: i } : null), env);
     }
   }
+  function localType(file, type, env) {
+    return declaredType(file, type, scope, fn.owner, (parts) => binding(parts, env, 'types'));
+  }
+  function reached(callee, args) {
+    evidence.calls.add(callee);
+    if (evidence === fn && !uncertain && args.some((v) => ['closure', 'future', 'function', 'argument'].includes(v?.kind))) {
+      // The callee may be analyzed later. Preserve the argument's bindings at this call site.
+      const captured = args.map((v) => v?.env ? { ...v, env: capture(v.env) } : v);
+      onUse(callee, (op, index) => op === 'await' ? resume(captured[index]) : call(captured[index], []));
+    }
+    return resultType(callee);
+  }
+  function resume(future) {
+    if (future?.kind === 'argument') {
+      if (evidence === fn && !uncertain) useParameter(fn, 'await', future.index);
+      return null;
+    }
+    if (future?.kind !== 'future') return null;
+    if (future.callee) return reached(future.callee, future.args);
+    const result = value(future.body, future.env, future.file);
+    return result === RETURN ? null : result;
+  }
   function call(callee, args) {
+    if (callee?.kind === 'argument') {
+      if (evidence === fn && !uncertain) useParameter(fn, 'call', callee.index);
+      return null;
+    }
+    if (callee?.kind === 'block-on') return resume(args[0]);
+    if (callee?.kind === 'thread-scope') return call(args[0], [THREAD_SCOPE]);
+    if (callee?.kind === 'once') return { kind: 'iterator', element: args[0], empty: false };
+    if (callee?.kind === 'constructor') return { kind: 'variant', tag: callee.tag, elements: args };
     if (callee?.kind === 'closure') {
       const env = frame(callee.env);
       params(callee.file, callee.node.getChild('ParamList'), env, args);
       const body = callee.node.lastChild;
       if (callee.node.getChild('async')) return { kind: 'future', body, env, file: callee.file };
-      return value(body, env, callee.file);
+      const result = value(body, env, callee.file);
+      return result === RETURN ? null : result; // return exits the invoked closure
     }
     if (callee?.kind !== 'function') return callee?.kind === 'type' ? callee : null;
-    if (callee.async) return { kind: 'future', callee };
-    fn.calls.add(callee);
-    return resultType(callee);
+    return callee.async ? { kind: 'future', callee, args } : reached(callee, args);
   }
   function resultType(group) {
     const types = group.defs.map((d) => declaredType(d.file, d.returns, d.scope, d.owner));
     return types[0] && types.every((t) => t === types[0]) ? types[0] : null;
   }
-  function block(node, outer, file) {
+  function block(node, outer, file, expected) {
     const statements = children(node).map((n) => n.name === 'AttributeItem' ? n.lastChild : n);
     const declarations = frame(outer, new Map(), true);
     for (const item of statements) {
@@ -86,103 +169,199 @@ function analyze(fn) {
         local.env = onlyItems(declarations);
         register(local, declarations.bindings); // Rust items are visible throughout their declaring block.
       } else if (item.name === 'UseDeclaration') {
-        imports(file, item, (name, parts) => { if (name !== '*') declarations.bindings.set(name, binding(parts, outer)); });
+        imports(file, item, (name, parts) => {
+          if (name === '*') return;
+          declarations.bindings.set(name, binding(parts, outer));
+          declarations.types.set(name, binding(parts, outer, 'types'));
+          declarations.macros.set(name, binding(parts, outer, 'macros'));
+        });
+      } else if (['ModItem', 'StructItem', 'EnumItem', 'TypeItem'].includes(item.name)) {
+        const name = item.getChild('BoundIdentifier') || item.getChild('TypeIdentifier');
+        if (name) {
+          declarations.types.set(text(file, name), null);
+          if (item.name === 'StructItem') declarations.bindings.set(text(file, name), null);
+        }
       }
     }
     let env = declarations, last = null;
     for (const statement of statements) {
       if (statement.name === 'LetDeclaration') {
         const next = frame(env);
-        const typed = statement.getChild(':')?.nextSibling;
-        const initial = value(statement.getChild('=')?.nextSibling, env, file);
-        bind(file, children(statement).find(pattern), typed ? declaredType(file, typed, scope, fn.owner) : initial, next);
+        const annotation = statement.getChild(':')?.nextSibling;
+        const typed = annotation && localType(file, annotation, env);
+        const initial = value(statement.getChild('=')?.nextSibling, env, file, typed);
+        if (exits(initial)) return initial;
+        const pat = children(statement).find(pattern), otherwise = statement.getChild('else')?.nextSibling;
+        if (otherwise && patternTruth(file, pat, initial) === false) return value(otherwise, env, file);
+        const bound = typed?.kind === 'sequence' && initial?.kind === 'sequence' ? { ...initial, ...typed, empty: initial.empty } : typed || initial;
+        bind(file, pat, bound, next);
         env = next; // closures retain the bindings from their point of declaration
+      } else if (statement.name === 'MacroDefinition') {
+        env = frame(env);
+        env.macros.set(text(file, statement.getChild('Identifier')), { kind: 'opaque-macro' });
       } else if (statement.name === 'ExpressionStatement' || expr(statement)) {
-        last = value(statement, env, file);
-        if (last === EXIT) break;
+        const tail = statement === statements.at(-2) && !statement.getChild(';');
+        last = value(statement, env, file, tail ? expected : null);
+        if (exits(last)) break;
       }
     }
     return last;
   }
   function macro(node, env, file) {
-    const name = names(file, node.firstChild).at(-1);
-    if (ASSERT.test(name)) { fn.direct = true; return null; }
-    if (name === 'bail' || name === 'ensure') { fn.handlesError = true; return null; }
-    if (!['vec', 'dbg', 'format', 'print', 'println', 'eprint', 'eprintln'].includes(name)) return null;
-    // Rust macros take opaque tokens. Only these known macros evaluate them as expressions.
+    const path = names(file, node.firstChild), name = path.at(-1), symbol = binding(path, env, 'macros');
+    if (symbol?.kind === 'opaque-macro') return null;
+    const primary = path.filter(Boolean)[0], pathLength = path.filter(Boolean).length;
+    const standard = path.length === 1 || (['std', 'core', 'alloc'].includes(primary) && binding([primary], env, 'types')?.kind === 'external');
+    if ((standard && pathLength <= 2 && (ASSERT.test(name) || name === 'assert_matches')) || symbol?.kind === 'assert-macro') {
+      evidence.direct = true;
+      return name === 'panic' || name === 'unreachable' ? HALT : null;
+    }
+    if (name === 'bail' || name === 'ensure') { evidence.handlesError = true; return null; }
     const tokens = children(node).find((p) => p.name.endsWith('Tokens'));
     if (!tokens) return null;
     const inner = file.source.slice(tokens.from + 1, tokens.to - 1);
-    const source = sourceFile(file.name, `fn _m() { let _ = ${name === 'vec' ? `[${inner}]` : `(${inner})`}; }`);
-    const parsed = source.tree.getChild('FunctionItem')?.getChild('Block')?.getChild('LetDeclaration')?.getChild('=')?.nextSibling;
-    return value(parsed, env, source);
+    function evaluated(sourceText, local = env) {
+      const source = sourceFile(file.name, `fn _m() { let _ = ${sourceText}; }`);
+      const parsed = source.tree.getChild('FunctionItem')?.getChild('Block')?.getChild('LetDeclaration')?.getChild('=')?.nextSibling;
+      return value(parsed, local, source);
+    }
+    if (symbol?.kind === 'join-macro') {
+      const joined = evaluated(`(${inner.replace(/^\s*biased\s*;/, '')})`);
+      return { kind: 'tuple', elements: (joined?.kind === 'tuple' ? joined.elements : [joined]).map(resume) };
+    }
+    if (symbol?.kind === 'select-macro') {
+      // One enabled, irrefutable branch reaches its handler. Multiple branches race.
+      // A disabled future expression is built but never polled.
+      const parts = children(tokens).slice(1, -1);
+      const arrows = parts.filter((p) => p.name === '=>'), first = arrows[0];
+      if (!first || (arrows.length > 1 && !(arrows.length === 2 && text(file, arrows[1].prevSibling) === 'else'))) return null;
+      const equal = parts.find((p) => p.name === '='), guard = parts.find((p) => p.from < first.from && text(file, p) === 'if');
+      if (!equal) return null;
+      const pat = file.source.slice(tokens.from + 1, equal.from).replace(/^\s*biased\s*;/, '').trim();
+      const enabled = guard ? evaluated(file.source.slice(guard.to, first.from)) : TRUE;
+      const future = evaluated(file.source.slice(equal.to, guard ? guard.prevSibling.from : first.from));
+      if (enabled === FALSE) {
+        return arrows[1] ? evaluated(file.source.slice(arrows[1].to, tokens.to - 1).replace(/,\s*$/, '')) : null;
+      }
+      if (enabled !== TRUE || !/^(?:_|(?:mut\s+)?[a-z][\w]*)$/.test(pat)) return null;
+      const local = frame(env);
+      local.bindings.set(pat.replace(/^mut\s+/, ''), resume(future));
+      const end = arrows[1]?.prevSibling?.prevSibling?.from ?? tokens.to - 1;
+      return evaluated(file.source.slice(first.to, end).replace(/,\s*$/, ''), local);
+    }
+    // Other macros take opaque tokens. Only these standard macros evaluate expressions.
+    if (!standard || !['vec', 'dbg', 'format', 'print', 'println', 'eprint', 'eprintln'].includes(name)) return null;
+    return evaluated(name === 'vec' ? `[${inner}]` : `(${inner})`);
   }
-  function invocation(node, env, file) {
+  function elementOf(iterable) {
+    if (iterable?.empty) return null;
+    return (iterable?.maps || []).reduce((v, f) => call(f, [v]), iterable?.element);
+  }
+  function invocation(node, env, file, expected) {
     const args = children(node.getChild('ArgList')).filter(expr);
     let target = node.firstChild;
-    if (target.name === 'GenericFunction') target = target.firstChild;
+    if (target.name === 'GenericFunction') {
+      expected = localType(file, children(target.getChild('TypeArgList')).find(isType), env);
+      target = target.firstChild;
+    }
     if (target.name === 'FieldExpression') {
       const recv = value(target.firstChild, env, file), name = text(file, target.lastChild);
       const values = args.map((a) => value(a, env, file));
       if (recv?.methods?.has(name)) return call(recv.methods.get(name), values);
+      if (recv?.kind === 'runtime' && name === 'block_on') return resume(values[0]);
+      if (recv === THREAD_SCOPE && name === 'spawn') return call(values[0], []);
       if (recv?.kind === 'sequence' && ['iter', 'iter_mut', 'into_iter'].includes(name)) return { ...recv, kind: 'iterator' };
       if (recv?.kind === 'iterator') {
         if (name === 'into_iter') return recv;
         if (name === 'map') return { ...recv, maps: [...(recv.maps || []), values[0]] };
-        if (name === 'for_each' && !recv.empty) {
-          const element = (recv.maps || []).reduce((v, f) => call(f, [v]), recv.element);
-          call(values[0], [element]);
-        }
+        if (name === 'for_each' && !recv.empty) call(values[0], [elementOf(recv)]);
+        // A custom FromIterator may discard its input. Vec's implementation consumes it.
+        if (name === 'collect' && expected?.container === 'vec') return { ...expected, element: elementOf(recv), empty: recv.empty };
       }
-      if (name === 'expect' || name === 'unwrap') fn.direct = true;
-      else if (!recv && CHECKER.test(name)) fn.namedChecker = true;
+      if (name === 'expect' || name === 'unwrap') evidence.direct = true;
+      else if ((!recv || recv.kind === 'argument') && CHECKER.test(name)) evidence.namedChecker = true;
       return null;
     }
     const callee = value(target, env, file), parts = names(file, target);
     const values = args.map((a) => value(a, env, file));
-    if (!callee && ['std::iter::once', 'core::iter::once'].includes(parts.join('::'))) return { kind: 'iterator', element: values[0] };
-    if (!callee && CHECKER.test(parts.at(-1) || '')) fn.namedChecker = true;
+    if (!callee && CHECKER.test(parts.at(-1) || '')) evidence.namedChecker = true;
     return call(callee, values);
   }
   function condition(node, env, file) {
-    if (node?.name !== 'LetDeclaration') { value(node, env, file); return env; }
+    if (node?.name !== 'LetDeclaration') return { env, result: value(node, env, file) };
     const child = frame(env);
-    bind(file, children(node).find(pattern), value(node.getChild('=')?.nextSibling, env, file), child);
-    return child;
+    const pat = children(node).find(pattern), subject = value(node.getChild('=')?.nextSibling, env, file);
+    bind(file, pat, subject, child);
+    const truth = patternTruth(file, pat, subject);
+    return { env: child, result: truth === undefined ? null : boolean(truth) };
   }
-  function value(node, env, file) {
+  function value(node, env, file, expected = null) {
     if (!node || node.type.isError) return null;
     if (isName(node) || node.name === 'ScopedIdentifier') return binding(names(file, node), env);
     const parts = children(node), expressions = () => parts.filter(expr);
     switch (node.name) {
-      case 'Block': return block(node, env, file);
+      case 'Boolean': return boolean(text(file, node) === 'true');
+      case 'GenericFunction': return value(node.firstChild, env, file);
+      case 'Block': return block(node, env, file, expected);
       case 'ExpressionStatement': case 'ParenthesizedExpression': case 'ReferenceExpression':
-        return value(expressions()[0], env, file);
-      case 'CallExpression': return invocation(node, env, file);
+        return value(expressions()[0], env, file, expected);
+      case 'CallExpression': return invocation(node, env, file, expected);
       case 'FieldExpression': return fieldType(value(node.firstChild, env, file), text(file, node.lastChild));
       case 'StructExpression': {
         for (const field of node.getChild('FieldInitializerList')?.getChildren('FieldInitializer') || []) {
           value(field.getChild(':')?.nextSibling, env, file);
         }
-        return binding(names(file, node.firstChild), env);
+        return binding(names(file, node.firstChild), env, 'types');
       }
       case 'MacroInvocation': return macro(node, env, file);
-      case 'ClosureExpression': return { kind: 'closure', node, env, file };
-      case 'AsyncBlock': return { kind: 'future', body: node.getChild('Block'), env, file };
-      case 'AwaitExpression': {
-        const future = value(node.firstChild, env, file);
-        if (future?.kind !== 'future') return null;
-        if (!future.callee) return value(future.body, future.env, future.file);
-        fn.calls.add(future.callee);
-        return resultType(future.callee);
-      }
-      case 'TryExpression': fn.handlesError = true; return value(node.firstChild, env, file);
+      case 'ClosureExpression': return { kind: 'closure', node, env: node.getChild('move') ? capture(env) : env, file };
+      case 'AsyncBlock': return { kind: 'future', body: node.getChild('Block'), env: node.getChild('move') ? capture(env) : env, file };
+      case 'AwaitExpression': return resume(value(node.firstChild, env, file));
+      case 'TryExpression': evidence.handlesError = true; return value(node.firstChild, env, file);
       case 'TupleExpression': return { kind: 'tuple', elements: expressions().map((n) => value(n, env, file)) };
       case 'ArrayExpression': {
         const entries = expressions(), values = entries.map((e) => value(e, env, file));
         const repeat = node.getChild(';')?.nextSibling;
-        return { kind: 'sequence', element: repeat || values.every((v) => v === values[0]) ? values[0] : null,
-          empty: repeat ? text(file, repeat) === '0' : entries.length === 0 };
+        const count = repeat?.name === 'Integer' ? Number(text(file, repeat)) : NaN;
+        return { kind: 'sequence', container: 'array', element: repeat || values.every((v) => v === values[0]) ? values[0] : null,
+          empty: repeat ? (Number.isFinite(count) ? count === 0 : undefined) : entries.length === 0 };
+      }
+      case 'UnaryExpression': {
+        const operand = value(expressions()[0], env, file);
+        if (exits(operand)) return operand;
+        return text(file, node.firstChild) === '!' && operand?.kind === 'bool' ? boolean(!operand.truth) : null;
+      }
+      case 'BinaryExpression': {
+        const [left, right] = expressions(), lhs = value(left, env, file);
+        if (exits(lhs)) return lhs;
+        const op = text(file, parts.find((p) => p.name.endsWith('Op')));
+        if (op === '&&' || op === '||') {
+          if (lhs?.kind !== 'bool') {
+            possible(() => value(right, env, file), false); // its writes are possible, its execution is not proven
+            return null;
+          }
+          if (op === '&&' ? !lhs.truth : lhs.truth) return lhs;
+          return value(right, env, file);
+        }
+        const rhs = value(right, env, file);
+        if (exits(rhs)) return rhs;
+        if (lhs?.kind === 'bool' && rhs?.kind === 'bool' && (op === '==' || op === '!=')) {
+          return boolean(op === '==' ? lhs.truth === rhs.truth : lhs.truth !== rhs.truth);
+        }
+        return null;
+      }
+      case 'AssignmentExpression': case 'CompoundAssignmentExpression': {
+        const rhs = value(node.lastChild, env, file);
+        if (exits(rhs)) return rhs;
+        const lhs = node.firstChild;
+        if (lhs.name !== 'Identifier') { value(lhs, env, file); return null; }
+        const name = text(file, lhs);
+        for (let at = env; at; at = at.outer) {
+          if (!at.bindings.has(name)) continue;
+          if (!at.itemFrame) at.bindings.set(name, uncertain || node.name !== 'AssignmentExpression' ? null : rhs);
+          break;
+        }
+        return null;
       }
       case 'RangeExpression': {
         const ends = expressions();
@@ -193,30 +372,48 @@ function analyze(fn) {
       }
       case 'ForExpression': {
         const iterable = value(node.getChild('in')?.nextSibling, env, file), inner = frame(env);
-        bind(file, parts.find(pattern), iterable?.element, inner);
-        if (!iterable?.empty) value(node.getChild('Block'), inner, file);
+        if (exits(iterable)) return iterable;
+        if (iterable?.empty) return null;
+        bind(file, parts.find(pattern), elementOf(iterable), inner);
+        const step = () => value(node.getChild('Block'), inner, file);
+        const result = iterable?.empty === false ? step() : possible(step);
+        if (iterable?.empty === false && (result === RETURN || result === HALT)) return result;
         return null;
       }
       case 'MatchExpression': {
         const subject = value(node.getChild('match')?.nextSibling, env, file);
+        if (exits(subject)) return subject;
+        const results = [];
         for (const arm of node.getChild('MatchBlock')?.getChildren('MatchArm') || []) {
-          const inner = frame(env);
-          bind(file, children(arm).find(pattern), subject, inner);
-          value(children(arm.getChild('Guard')).find(expr), inner, file);
-          value(arm.getChild('=>')?.nextSibling, inner, file);
+          const inner = frame(env), pat = children(arm).find(pattern), fits = patternTruth(file, pat, subject);
+          if (fits === false) continue;
+          bind(file, pat, subject, inner);
+          const guard = arm.getChild('Guard'), accepted = guard ? value(children(guard).find(expr), inner, file) : TRUE;
+          if (accepted === FALSE) continue;
+          const branch = () => value(arm.getChild('=>')?.nextSibling, inner, file, expected);
+          results.push(fits === true && accepted === TRUE ? branch() : possible(branch));
+          if (fits === true && accepted === TRUE) break;
         }
-        return null;
+        return commonOutcome(results);
       }
       case 'WhileExpression': case 'IfExpression': {
-        const test = node.firstChild.nextSibling, inner = condition(test, env, file);
-        if (text(file, test) !== 'false') value(node.getChild('Block'), inner, file);
-        if (text(file, test) !== 'true') value(node.getChild('else')?.nextSibling, env, file);
-        return null;
+        const test = condition(node.firstChild.nextSibling, env, file);
+        if (exits(test.result)) return test.result;
+        const branch = () => value(node.getChild('Block'), test.env, file, expected);
+        const body = test.result === FALSE ? null : test.result === TRUE ? branch() : possible(branch);
+        if (node.name === 'WhileExpression') return test.result !== TRUE || body === BREAK ? null : body === RETURN ? RETURN : HALT;
+        if (test.result === TRUE) return body;
+        const alternative = () => value(node.getChild('else')?.nextSibling, env, file, expected);
+        const other = test.result === FALSE ? alternative() : possible(alternative);
+        return test.result === FALSE ? other : commonOutcome([body, other]);
       }
-      case 'LoopExpression': return value(node.getChild('Block'), env, file);
+      case 'LoopExpression': {
+        const result = value(node.getChild('Block'), env, file);
+        return result === BREAK ? null : result === RETURN ? RETURN : HALT;
+      }
       case 'ReturnExpression': case 'BreakExpression': case 'ContinueExpression':
-        expressions().forEach((n) => value(n, env, file));
-        return EXIT;
+        expressions().forEach((n) => value(n, env, file, expected));
+        return node.name === 'ReturnExpression' ? RETURN : node.name === 'BreakExpression' ? BREAK : CONTINUE;
       default:
         if (EAGER.has(node.name)) expressions().forEach((n) => value(n, env, file));
         return null;
@@ -224,25 +421,45 @@ function analyze(fn) {
   }
   const env = frame(fn.env);
   if (fn.owner) env.bindings.set('self', fn.owner);
-  params(fn.file, fn.params, env, []);
-  value(fn.body, env, fn.file);
+  params(fn.file, fn.params, env, [], true);
+  value(fn.body, env, fn.file, declaredType(fn.file, fn.returns, scope, fn.owner));
 }
 
 // An unresolved or ambiguous symbol supplies no proof until every matching definition
 // can fail. Each proven symbol wakes its callers once, independent of declaration order.
 function prove(unit) {
   const queue = [];
+  const listeners = new Map(), actions = [];
+  function useParameter(fn, op, index) {
+    const key = `${op}:${index}`, group = fn.group;
+    fn.uses.add(key);
+    if (group.uses.has(key) || !group.defs.every((d) => d.uses.has(key))) return;
+    group.uses.set(key, { op, index });
+    for (const apply of listeners.get(group) || []) actions.push(() => apply(op, index));
+  }
+  function onUse(group, apply) {
+    for (const { op, index } of group.uses.values()) actions.push(() => apply(op, index));
+    if (group.unit !== unit) return; // the library summary is already complete
+    if (!listeners.has(group)) listeners.set(group, []);
+    listeners.get(group).push(apply);
+  }
   function mark(fn) {
     if (fn.proven) return;
     fn.proven = true;
     if (--fn.group.remaining === 0) { fn.group.proven = true; queue.push(fn.group); }
   }
-  for (const fn of unit.functions) analyze(fn); // includes the local items collected from function blocks
+  // A wrapper can forward a callback before its callee's definition is visited.
+  // Each proven parameter use wakes its call sites once, including transitive forwarding.
+  let analyzed = 0, applied = 0;
+  while (analyzed < unit.functions.length || applied < actions.length) {
+    while (analyzed < unit.functions.length) analyze(unit.functions[analyzed++], useParameter, onUse);
+    while (applied < actions.length) actions[applied++]();
+  }
   for (const fn of unit.functions) {
     fn.group.remaining = fn.group.defs.length;
     for (const callee of fn.calls) if (callee.unit === unit) callee.dependents.push(fn);
   }
-  for (const fn of unit.functions) if (fn.direct || [...fn.calls].some((c) => c.proven)) mark(fn);
+  for (const fn of unit.functions) if (fn.direct || fn.namedChecker || [...fn.calls].some((c) => c.proven)) mark(fn);
   for (let i = 0; i < queue.length; i++) for (const caller of queue[i].dependents) mark(caller);
   return unit;
 }
@@ -255,33 +472,80 @@ function manifestOf(file, files) {
   }
 }
 
-function libraryTarget(ctx, manifest) {
-  const fields = new Map();
-  let section = '';
+function packageTargets(ctx, manifest) {
+  const dir = path.dirname(manifest), fields = new Map(), tests = [];
+  let section = '', autoTests = true, test;
   for (const line of (ctx.headReader.read(manifest) || '').split('\n')) {
-    const header = /^\s*\[([^\]]+)\]/.exec(line);
-    if (header) section = header[1];
-    else if (section === 'lib' || section === 'package') {
+    const header = /^\s*(\[\[?)([^\]]+)\]\]?/.exec(line);
+    if (header) {
+      section = header[2];
+      test = header[1] === '[[' && section === 'test' ? {} : null;
+      if (test) tests.push(test);
+    } else {
+      if (section === 'package' && /^\s*autotests\s*=\s*false\b/.test(line)) autoTests = false;
       const field = /^\s*(name|path)\s*=\s*["']([^"']+)["']/.exec(line);
-      if (field) fields.set(`${section}.${field[1]}`, field[2]);
+      if (field && test) test[field[1]] = field[2];
+      else if (field && (section === 'package' || section === 'lib')) fields.set(`${section}.${field[1]}`, field[2]);
     }
   }
   const name = (fields.get('lib.name') || fields.get('package.name') || '').replace(/-/g, '_');
-  const entry = path.join(path.dirname(manifest), fields.get('lib.path') || 'src/lib.rs');
-  return { name, unit: ctx.headFiles.has(entry) ? prove(items(ctx, entry, name, null)) : null };
+  const entry = path.join(dir, fields.get('lib.path') || 'src/lib.rs');
+  const explicit = tests.flatMap((target) => target.path ? [path.join(dir, target.path)] : target.name ?
+    [path.join(dir, 'tests', `${target.name}.rs`), path.join(dir, 'tests', target.name, 'main.rs')] : []);
+  return { dir, name, autoTests, explicit: explicit.filter((p) => ctx.headFiles.has(p)),
+    lib: ctx.headFiles.has(entry) ? prove(items(ctx, entry, name, null)) : null };
 }
 
 function rustTestHelpers(ctx) {
-  const libraries = new Map(), targets = new Map();
-  return (file, line) => {
-    if (!targets.has(file)) {
-      const manifest = manifestOf(file, ctx.headFiles);
-      if (manifest && !libraries.has(manifest)) libraries.set(manifest, libraryTarget(ctx, manifest));
-      const lib = libraries.get(manifest);
-      targets.set(file, lib?.unit?.byFile.has(file) ? lib.unit : prove(items(ctx, file, lib?.name, lib?.unit)));
+  const packages = new Map(), units = new Map(), targets = new Map();
+  const conventional = /^tests\/(?:[^/]+\.rs|[^/]+\/main\.rs)$/;
+  let auto;
+  function unit(entry, pkg, unknownRoot = false) {
+    if (!units.has(entry)) units.set(entry, prove(items(ctx, entry, pkg?.name, pkg?.lib, unknownRoot)));
+    return units.get(entry);
+  }
+  function members(pkg, manifest) {
+    if (!auto) {
+      // Nested modules can be included by unrelated targets with #[path]. Enumerate the
+      // possible Cargo entry points once, then follow each target's actual mod declarations.
+      auto = new Map();
+      for (const file of ctx.headFiles) {
+        if (!/(?:^|\/)tests\/(?:[^/]+\.rs|[^/]+\/main\.rs)$/.test(file)) continue;
+        const owner = manifestOf(file, ctx.headFiles);
+        if (!owner || !conventional.test(path.relative(path.dirname(owner), file))) continue;
+        if (!auto.has(owner)) auto.set(owner, []);
+        auto.get(owner).push(file);
+      }
     }
-    const fn = targets.get(file).byFile.get(file)?.get(line);
-    return Boolean(fn?.proven || fn?.handlesError || fn?.namedChecker);
+    if (!pkg.members) {
+      pkg.members = new Map();
+      const entries = new Set([...pkg.explicit, ...(pkg.autoTests ? auto.get(manifest) || [] : [])]);
+      for (const entry of entries) {
+        const target = unit(entry, pkg);
+        for (const file of target.byFile.keys()) {
+          if (!pkg.members.has(file)) pkg.members.set(file, []);
+          pkg.members.get(file).push(target);
+        }
+      }
+    }
+    return pkg.members;
+  }
+  function owners(file) {
+    const manifest = manifestOf(file, ctx.headFiles);
+    if (!manifest) return [unit(file)];
+    if (!packages.has(manifest)) packages.set(manifest, packageTargets(ctx, manifest));
+    const pkg = packages.get(manifest), relative = path.relative(pkg.dir, file);
+    if (pkg.lib?.byFile.has(file)) return [pkg.lib];
+    if (pkg.explicit.includes(file) || (pkg.autoTests && conventional.test(relative))) return [unit(file, pkg)];
+    return members(pkg, manifest).get(file) || [unit(file, pkg, true)];
+  }
+  return (file, line) => {
+    if (!targets.has(file)) targets.set(file, owners(file));
+    const outcomes = targets.get(file).map((target) => {
+      const fn = target.byFile.get(file)?.get(line);
+      return fn ? Boolean(fn.proven || fn.handlesError) : null;
+    });
+    return outcomes.includes(false) ? false : outcomes.includes(null) ? null : true;
   };
 }
 

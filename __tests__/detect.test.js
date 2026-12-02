@@ -532,6 +532,172 @@ impl Sink { pub fn for_each<F: FnMut(())>(&self, _visit: F) {} }
     }
   });
 
+  test('Rust credits reachable boolean operands, consumed maps and the resolved crate', () => {
+    const cases = [
+      ['skip_and', 'let _ = false && ::fixture::probe();', true],
+      ['skip_or', 'let _ = true || ::fixture::probe();', true],
+      ['take_and', 'let _ = true && ::fixture::probe();', false],
+      ['take_or', 'let _ = false || ::fixture::probe();', false],
+      ['skip_nested', 'let yes = true; let _ = !yes && ::fixture::probe();', true],
+      ['after_return', 'if true { return; } ::fixture::probe();', true],
+      ['all_return', 'if std::hint::black_box(true) { return; } else { return; } ::fixture::probe();', true],
+      ['after_break', 'loop { break; } ::fixture::probe();', false],
+      ['loop_return', 'for _ in [1] { return; } ::fixture::probe();', true],
+      ['match_return', 'match true { true => return, false => (), } ::fixture::probe();', true],
+      ['collect_map', 'let _: Vec<_> = [1].iter().map(|_| ::fixture::probe()).collect();', false],
+      ['collect_generic', 'drop([1].iter().map(|_| ::fixture::probe()).collect::<Vec<_>>());', false],
+      ['store_map', 'let _pending = [1].iter().map(|_| ::fixture::probe());', true],
+      ['consume_for', 'for _ in [1].iter().map(|_| ::fixture::probe()) {}', false],
+      ['empty_map', 'let _: Vec<_> = [1; 0].iter().map(|_| ::fixture::probe()).collect();', true],
+      ['custom_collection', 'let _: Ignore = [1].iter().map(|_| ::fixture::probe()).collect();', true],
+      ['custom_receiver', 'let _: Vec<_> = Sink.map(|_| ::fixture::probe()).collect();', true],
+      ['local_quiet', 'fixture::probe();', true],
+      ['actual_library', '::fixture::probe();', false],
+      ['actual_alias', 'from_library();', false],
+      ['mutated_false', 'let mut armed: bool = true; armed = false; let _ = armed && ::fixture::probe();', true],
+      ['mutated_true', 'let mut armed: bool = false; armed = true; let _ = armed && ::fixture::probe();', false],
+      ['rebound_quiet', 'let mut cb: fn() -> bool = ::fixture::probe; cb = fixture::probe; cb();', true],
+      ['rebound_loud', 'let mut cb: fn() -> bool = fixture::probe; cb = ::fixture::probe; cb();', false],
+      ['local_collection_alias', 'use FakeVec as Vec; let _: Vec<_> = [1].iter().map(|_| ::fixture::probe()).collect();', true],
+      ['standard_collection_alias', 'use std::vec::Vec as Buffer; let _: Buffer<_> = [1].iter().map(|_| ::fixture::probe()).collect();', false],
+    ];
+    const text = [
+      'mod fixture { pub fn probe() -> bool { false } }',
+      'use ::fixture::{probe as from_library};',
+      'struct Ignore; impl<T> FromIterator<T> for Ignore { fn from_iter<I: IntoIterator<Item=T>>(_: I) -> Self { Ignore } }',
+      'struct Sink; impl Sink { fn map<F: FnMut(i32) -> bool>(self, _: F) -> Self { self } fn collect(self) -> Vec<bool> { Vec::new() } }',
+      'struct FakeVec<T>(std::marker::PhantomData<T>); impl<T> FromIterator<T> for FakeVec<T> { fn from_iter<I: IntoIterator<Item=T>>(_: I) -> Self { FakeVec(std::marker::PhantomData) } }',
+    ];
+    const expected = [];
+    for (const [name, body, gap] of cases) {
+      if (gap) expected.push(text.length + 1);
+      text.push('#[test]', `fn ${name}() { ${body} }`);
+    }
+    const root = repo({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n',
+      'src/lib.rs': 'pub fn probe() -> bool { assert!(false); true }\n',
+    }, { 'tests/flow.rs': text.join('\n') + '\n' });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'tests/flow.rs');
+      expect(rows.map((i) => i.line)).toEqual(expected);
+    }
+  });
+
+  test('Rust resolves nested tests from their Cargo target and follows known let-else outcomes', () => {
+    const scenarios = [
+      ['root_quiet', 'crate::support::record();', true],
+      ['root_loud', 'crate::support::signal();', false],
+      ['local_loud', 'support::record();', false],
+      ['missing', 'let Some(_) = None::<u8> else { panic!("missing value") };', false],
+      ['present', 'let Some(_) = Some(1u8) else { panic!("missing value") };', true],
+      ['absent_exits', 'let Some(_) = None::<u8> else { return }; fixture::probe();', true],
+      ['present_continues', 'let Some(_) = Some(1u8) else { return }; fixture::probe();', false],
+    ];
+    const lines = ['mod support { pub fn record() { fixture::probe(); } }'], gaps = [];
+    for (const [name, body, gap] of scenarios) {
+      if (gap) gaps.push(lines.length + 1);
+      lines.push('#[test]', `fn ${name}() { ${body} }`);
+    }
+    const root = repo({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n[[test]]\nname = "custom"\npath = "custom/runner.rs"\n',
+      'src/lib.rs': 'pub fn probe() { assert!(false); }\n',
+    }, {
+      'tests/integration.rs': 'mod support { pub fn record() {} pub fn signal() { fixture::probe(); } }\nmod integration { mod cases; }\n',
+      'tests/integration/cases.rs': lines.join('\n') + '\n',
+      'custom/runner.rs': 'mod support { pub fn signal() { fixture::probe(); } }\n#[path = "../tests/shared/cases.rs"] mod cases;\n',
+      'tests/other.rs': 'mod support { pub fn signal() {} }\n#[path = "shared/cases.rs"] mod cases;\n',
+      'tests/shared/cases.rs': '#[test]\nfn shared() { crate::support::signal(); }\n',
+    });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail');
+      expect(rows.filter((i) => i.file === 'tests/integration/cases.rs').map((i) => i.line)).toEqual(gaps);
+      expect(rows.filter((i) => i.file === 'tests/shared/cases.rs').map((i) => i.line)).toEqual([1]);
+    }
+  });
+
+  test('Rust follows executing callbacks, executors and known macros while retaining discarded work', () => {
+    const cases = [
+      ['local_callback', 'fixture::visit(|_| signal());', false],
+      ['forward_callback', 'forward(|| signal());', false],
+      ['drop_callback', 'discard(|| signal());', true],
+      ['skip_callback', 'skip(|| signal());', true],
+      ['unknown_callback', 'outside::accept(|| signal());', true],
+      ['block_on', 'futures::executor::block_on(async { signal(); });', false],
+      ['block_on_alias', 'drive(async { signal(); });', false],
+      ['custom_executor', 'Sink.block_on(async { signal(); });', true],
+      ['thread_scope', 'std::thread::scope(|_| signal());', false],
+      ['thread_spawn', 'std::thread::scope(|s| { s.spawn(|| signal()); });', false],
+      ['typed_runtime', 'run(runtime());', false],
+      ['async_callback', 'drive(eventually(|| signal()));', false],
+      ['drop_async_callback', 'drop(eventually(|| signal()));', true],
+      ['runs_command', 'command_helper(bin());', false],
+      ['noop_checker', 'assert_idle();', true],
+      ['ignored_result', 'let _ = fallible();', true],
+      ['joined', 'tokio::join!(later(), idle());', false],
+      ['joined_quiet', 'tokio::join!(idle());', true],
+      ['selected', 'tokio::select! { v = idle() => assert_eq!(v, ()), }', false],
+      ['disabled_selection', 'tokio::select! { _ = later(), if false => signal(), else => (), }', true],
+      ['fallback_selection', 'tokio::select! { _ = idle(), if false => (), else => signal(), }', false],
+      ['racing_selection', 'tokio::select! { _ = idle() => (), _ = idle() => signal(), }', true],
+      ['unknown_macro', 'ignore!(later().await, assert!(false));', true],
+      ['snapshot', 'insta::assert_snapshot!("value");', false],
+      ['assert_matches', 'assert_matches!(1, 2);', false],
+      ['approximate', 'approx::assert_relative_eq!(1.0, 2.0);', false],
+      ['keyword_negation', 'if !(read().unwrap()) {}', false],
+      ['shadowed_scope', '{ mod std { pub mod thread { pub fn scope<F: FnOnce(())>(_: F) {} } } std::thread::scope(|_| signal()); }', true],
+      ['shadowed_assert', '{ macro_rules! assert { ($x:expr) => { () } } assert!(false); }', true],
+    ];
+    const text = [
+      'use futures::executor::block_on as drive;',
+      'fn signal() { panic!("checked"); }',
+      'fn forward(f: impl FnOnce()) { execute(f); } fn execute(f: impl FnOnce()) { f(); }',
+      'fn discard(f: impl FnOnce()) { drop(f); } fn skip(f: impl FnOnce()) { if false { f(); } }',
+      'async fn eventually(f: impl FnOnce()) { f(); } async fn later() { signal(); } async fn idle() {}',
+      'struct Sink; impl Sink { fn block_on<F>(&self, _: F) {} }',
+      'fn run(rt: &tokio::runtime::Runtime) { rt.block_on(async { signal() }); }',
+      'fn command_helper(cmd: &mut Command) { cmd.assert().success(); } fn assert_idle() {}',
+      'fn fallible() -> Result<(), Error> { action()?; Ok(()) }',
+      'macro_rules! ignore { ($($t:tt)*) => { () }; }',
+    ];
+    const expected = [];
+    for (const [name, body, gap] of cases) {
+      if (gap) expected.push(text.length + 1);
+      text.push('#[test]', `fn ${name}() { ${body} }`);
+    }
+    const root = repo({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n',
+      'src/lib.rs': 'pub fn visit<F: FnOnce(u8)>(f: F) { f(1); }\n',
+    }, { 'tests/execution.rs': text.join('\n') + '\n' });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'tests/execution.rs');
+      expect(rows.map((i) => i.line)).toEqual(expected);
+    }
+  });
+
+  test('Rust resolves value and module namespaces and indexes test bodies inside item macros', () => {
+    const root = repo({ 'Cargo.toml': '[package]\nname = "wrapper"\nversion = "0.1.0"\n' }, {
+      'tests/items.rs': [
+        'mod common { pub fn ready() -> bool { true } }',
+        '#[test]', 'fn common() { assert!(common::ready()); }',
+        'fn trace() { assert!(false); } mod trace { pub fn record() {} }',
+        '#[test]', 'fn calls_function() { trace(); }',
+        '#[test]', 'fn calls_module() { trace::record(); }',
+        '#[test]', 'fn same_local_name() { let trace = || (); trace::record(); }',
+        'proptest! {', '    #[test]', '    fn roundtrip(x in 0u32..10) { assert_eq!(x, x); }',
+        '    #[test]', '    fn inert(x in 0u32..10) { let message = "assert!(false)"; drop(|| trace()); }', '}',
+        'cfg_if! { if #[cfg(unix)] {', '    #[test]', '    fn selected() { trace(); }', '} }',
+        'paste! {', '    #[test]', '    fn pasted() { trace(); }', '}',
+        'custom! {', '    #[test]', '    fn opaque() { trace(); }', '}',
+        '',
+      ].join('\n'),
+    });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'tests/items.rs');
+      expect(rows.filter((i) => i.severity === 'high').map((i) => i.line)).toEqual([7, 9, 14]);
+      expect(rows.filter((i) => i.severity === 'review').map((i) => i.line)).toEqual([26]);
+    }
+  });
+
   test('shell tests that can fail through errexit or a guarded marker are fine', () => {
     const root = repo({ 'README.md': 'x\n' }, {
       'tests/a.sh': '#!/bin/bash -e\nrun_thing\necho PASS\n',
