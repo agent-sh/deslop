@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- `test-cannot-fail` resolves Rust helpers from the Cargo target that owns the test module. It follows receiver fields, consumed iterators, invoked callbacks and awaited futures, including standard thread scopes and recognized async executors. It checks literal test bodies in common item macros and sends unresolved generated tests to review.
+- `test-cannot-fail` resolves Rust helpers from the Cargo target that owns the test module. It follows receiver fields, consumed iterators, invoked callbacks and awaited futures, including standard thread scopes and recognized async executors. Unresolved generated tests, callbacks passed to unknown code, and races between `select!` branches are reported for review.
 - The detector excludes symlinked paths before every check, including agnix, and lists them under `skipped`. Neither internal nor external link targets are read; revision blobs, worktree files, parent directories and `.deslop.json` are covered. Confirmation preserves skipped-check notices and detector errors in fallback, dry-run and configuration-error output.
 - Confirmation reads Tower Crane `ladder.small` and inherits its default `harness`. A configured but unusable rung fails explicitly. Legacy `roles` files are refused.
 - A program that exits before reading all its input (a failing `git cat-file --batch-check`) is reported with its exit status, not as a broken pipe it could not run.

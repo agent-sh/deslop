@@ -87,7 +87,7 @@ module.exports = {
             if (result === true) continue;
             if (result === null) {
               items.push({ check: 'test-cannot-fail', severity: 'review', file: f.path, line: i + 1, excerpt: lines[i].trim().slice(0, 160),
-                message: 'could not resolve this Rust test body; check the generated test for an assertion' });
+                message: 'could not determine whether this Rust test reaches an assertion in its body or a called helper' });
               continue;
             }
           } else {

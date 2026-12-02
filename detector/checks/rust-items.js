@@ -18,12 +18,14 @@ function intrinsic(paths, symbol) {
 }
 intrinsic(['std::vec::Vec', 'alloc::vec::Vec'], STD_VEC);
 intrinsic(['std::iter::once', 'core::iter::once'], { kind: 'once' });
+intrinsic(['std::mem::drop', 'core::mem::drop'], { kind: 'discard' });
 intrinsic(['futures::executor::block_on', 'futures_executor::block_on'], { kind: 'block-on' });
 intrinsic(['std::thread::scope'], { kind: 'thread-scope' });
 intrinsic(['tokio::runtime::Runtime', 'tokio::runtime::Handle'], RUNTIME);
 intrinsic(['tokio::join', 'futures::join'], { kind: 'join-macro' });
 intrinsic(['tokio::select'], { kind: 'select-macro' });
 intrinsic(['std::assert_matches::assert_matches', 'core::assert_matches::assert_matches',
+  'pretty_assertions::assert_eq', 'pretty_assertions::assert_ne',
   'assert_matches::assert_matches', 'insta::assert_snapshot', 'insta::assert_debug_snapshot',
   'insta::assert_json_snapshot', 'insta::assert_yaml_snapshot', 'insta::assert_ron_snapshot',
   'approx::assert_relative_eq', 'approx::assert_abs_diff_eq', 'approx::assert_ulps_eq'], { kind: 'assert-macro' });
@@ -122,6 +124,7 @@ function resolve(scope, [first, ...rest], namespace = 'values', visiting = new S
     symbol = lookup(scope, first, space, visiting);
     if (!symbol && !scope[space].has(first) && !scope.imports.has(first)) {
       if (first === 'Vec' && space === 'types') return STD_VEC;
+      if (first === 'drop' && space === 'values') return external.get('std::mem::drop');
       symbol = first === scope.unit.libName ? scope.unit.library?.root : external.get(first);
     }
   }

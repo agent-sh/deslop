@@ -670,7 +670,7 @@ impl Sink { pub fn for_each<F: FnMut(())>(&self, _visit: F) {} }
     }, { 'tests/execution.rs': text.join('\n') + '\n' });
     for (const args of [[], ['--scope=repo']]) {
       const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'tests/execution.rs');
-      expect(rows.map((i) => i.line)).toEqual(expected);
+      expect(rows.map((i) => i.line).sort((a, b) => a - b)).toEqual(expected);
     }
   });
 
@@ -695,6 +695,68 @@ impl Sink { pub fn for_each<F: FnMut(())>(&self, _visit: F) {} }
       const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'tests/items.rs');
       expect(rows.filter((i) => i.severity === 'high').map((i) => i.line)).toEqual([7, 9, 14]);
       expect(rows.filter((i) => i.severity === 'review').map((i) => i.line)).toEqual([26]);
+    }
+  });
+
+  test('Rust keeps expression arguments in place and reports unverified callback execution for review', () => {
+    const cases = [
+      ['float_elements', 'for x in [0.5, 1.5] { assert!(x > 0.0); }'],
+      ['char_elements', "for c in ['a', 'b'] { assert_ne!(c, 'z'); }"],
+      ['float_vector', 'vec![0.1, 0.2].iter().for_each(|_| signal());'],
+      ['literal_argument', "visit(0.5, 'x', || signal());"],
+      ['unsafe_body', 'unsafe { signal(); }'],
+      ['labeled_body', "'work: { signal(); break 'work; }"],
+      ['after_labeled_break', "'work: { break 'work; signal(); } signal();"],
+      ['labeled_inert', "'work: { break 'work; signal(); }", 'high'],
+      ['nested_labeled_exit', "'outer: loop { loop { break 'outer; } signal(); }", 'high'],
+      ['after_conditional_break', "'work: { if outside::enabled() { break 'work; } else { break 'work; } signal(); } signal();"],
+      ['const_body', 'let _ = const { assert_eq!(1, 1); };'],
+      ['try_body', 'let _: Result<(), ()> = try { signal(); };'],
+      ['discard_try_result', 'let _: Result<(), ()> = try { read()?; };', 'high'],
+      ['cast_operand', 'let _ = read().unwrap() as usize;'],
+      ['update_operator', 'let mut armed = true; armed |= false; if armed { signal(); }'],
+      ['conditional_callback', 'conditional(|| signal());'],
+      ['conditional_call_site', 'if outside::enabled() { visit(0.5, \'x\', || signal()); }'],
+      ['loop_callback', 'each(|| signal());'],
+      ['conditional_future', 'await_if_enabled(async { signal(); }).await;', undefined, true],
+      ['inactive_callback', 'never(|| signal());', 'high'],
+      ['external_callback', 'outside::maybe(|| signal());', 'review'],
+      ['external_future', 'outside::maybe(async { signal(); });', 'review'],
+      ['external_method', 'outside::rows().iter().for_each(|_| signal());', 'review'],
+      ['external_forwarder', 'forward(|| signal());', 'review'],
+      ['external_in_helper', 'wrapped();', 'review'],
+      ['drop_future', 'std::mem::drop(async { signal(); });', 'high'],
+      ['drop_closure', 'drop(|| signal());', 'high'],
+      ['pretty_eq', 'pretty_assertions::assert_eq!(2, 3);'],
+      ['pretty_alias', 'pretty_eq!(2, 3);'],
+      ['unknown_assert_macro', 'external_checks::assert_ok!(read());', 'review'],
+      ['shadowed_macro', '{ macro_rules! assert_ok { ($v:expr) => { () } } assert_ok!(signal()); }', 'high'],
+      ['select_race', 'tokio::select! { _ = later() => signal(), _ = later() => panic!("timeout"), }', 'review'],
+    ];
+    const lines = ['use callbacks::*;', 'use pretty_assertions::assert_eq as pretty_eq;'];
+    const expected = [];
+    for (const [name, body, severity, asyncTest] of cases) {
+      if (severity) expected.push([lines.length + 1, severity]);
+      lines.push(asyncTest ? '#[tokio::test]' : '#[test]', `${asyncTest ? 'async ' : ''}fn ${name}() { ${body} }`);
+    }
+    const root = repo({
+      'Cargo.toml': '[package]\nname = "callbacks"\nversion = "0.1.0"\nedition = "2021"\n',
+      'src/lib.rs': [
+        'pub fn signal() { panic!("observed"); }',
+        'pub fn visit<F: FnOnce()>(_: f64, _: char, f: F) { f(); }',
+        'pub fn conditional<F: FnOnce()>(f: F) { if outside::enabled() { f(); } }',
+        'pub fn each<F: Fn()>(f: F) { for _ in outside::rows() { f(); } }',
+        'pub async fn await_if_enabled<F: std::future::Future<Output=()>>(f: F) { if outside::enabled() { f.await; } }',
+        'pub fn never<F: FnOnce()>(f: F) { if false { f(); } }',
+        'pub fn forward<F: FnOnce()>(f: F) { outside::maybe(f); }',
+        'pub fn wrapped() { outside::maybe(|| signal()); }',
+        'pub fn read() -> Result<u8, ()> { Ok(1) }',
+        'pub async fn later() {}',
+      ].join('\n'),
+    }, { 'tests/callbacks.rs': lines.join('\n') + '\n' });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'tests/callbacks.rs');
+      expect(rows.sort((a, b) => a.line - b.line).map((i) => [i.line, i.severity])).toEqual(expected);
     }
   });
 
