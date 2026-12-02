@@ -493,6 +493,45 @@ fn empty() { record(); }
     }
   });
 
+  test('Rust follows receiver fields, lexical bindings and eager iterator callbacks', () => {
+    const cases = [
+      ['quiet_field', 'let reading = Reading; let rack = QuietRack { reading: Quiet }; rack.reading.observe();', true],
+      ['asserting_field', 'let reading = Quiet; let rack = LoudRack { reading: Reading }; rack.reading.observe();', false],
+      ['quiet_loop', 'let reading = Reading; for reading in [Quiet] { reading.observe(); }', true],
+      ['asserting_loop', 'let reading = Quiet; for reading in [Reading] { reading.observe(); }', false],
+      ['quiet_match', 'let reading = Reading; match Quiet { reading => reading.observe(), }', true],
+      ['asserting_match', 'let reading = Quiet; match Reading { reading => reading.observe(), }', false],
+      ['outside_block', '{ fn record() { assert!(false); } } record();', true],
+      ['inside_block', '{ record(); fn record() { assert!(false); } }', false],
+      ['visits_items', '[Reading].iter().for_each(|item| item.observe());', false],
+      ['visits_once', 'std::iter::once(()).for_each(|_| Reading.observe());', false],
+      ['drops_iterator', 'drop([Reading].iter().map(|item| item.observe()));', true],
+      ['custom_visitor', 'Sink.for_each(|_| Reading.observe());', true],
+    ];
+    const text = ['use scope_sample::{Reading, Quiet, QuietRack, LoudRack, Sink};', 'fn record() {}'];
+    const expected = [];
+    for (const [name, body, gap] of cases) {
+      if (gap) expected.push(text.length + 1);
+      text.push('#[test]', `fn ${name}() { ${body} }`);
+    }
+    const root = repo({
+      'Cargo.toml': '[package]\nname = "scope-sample"\nversion = "0.1.0"\nedition = "2021"\n',
+      'src/lib.rs': `pub struct Reading;
+pub struct Quiet;
+pub struct QuietRack { pub reading: Quiet }
+pub struct LoudRack { pub reading: Reading }
+pub struct Sink;
+impl Reading { pub fn observe(&self) { assert!(false); } }
+impl Quiet { pub fn observe(&self) {} }
+impl Sink { pub fn for_each<F: FnMut(())>(&self, _visit: F) {} }
+`,
+    }, { 'tests/scope.rs': text.join('\n') + '\n' });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'tests/scope.rs');
+      expect(rows.map((i) => i.line)).toEqual(expected);
+    }
+  });
+
   test('shell tests that can fail through errexit or a guarded marker are fine', () => {
     const root = repo({ 'README.md': 'x\n' }, {
       'tests/a.sh': '#!/bin/bash -e\nrun_thing\necho PASS\n',

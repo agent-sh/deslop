@@ -49,7 +49,7 @@ node scripts/detect.js . --json | node scripts/confirm.js   # findings confirmed
 | `missing-path`, `broken-anchor` | Cited paths and Markdown heading links that resolve to nothing |
 | `scope-claim` | PR text or commits claiming docs-only or test-only over a code change |
 | `review-provenance` | Review history in code comments |
-| `test-cannot-fail`, `test-swallows-failure` | Tests with no assertion, scripts with no failing exit, swallowed errors |
+| `test-cannot-fail`, `test-swallows-failure` | Tests with no assertion, scripts with no failing exit, swallowed errors. The bundled Rust parser resolves local and same-crate helper calls. Unresolved receivers and opaque macros go to confirmation. |
 | `displaced-doc-comment`, `duplicate-line` | Code inserted between a doc comment and its item; lines written twice |
 | `no-caller`, `unread-setting` | Added code nothing calls, settings nothing reads |
 | `dropped-rule` | Rules and reasons a doc or prompt rewrite removed |

@@ -1,394 +1,249 @@
 'use strict';
 
 const path = require('node:path').posix;
-const { IDENT, rustTokens, afterAngles, pathAt, typeAt, itemEnd, functionAt, imports } = require('./rust-items');
+const { children, text, names, isName, isType, imports, member, resolve, declaredType, functionItem, register, items, sourceFile } = require('./rust-items');
 
-const ASSERT_MACRO = /^(?:assert(?:_eq|_ne)?|debug_assert(?:_eq|_ne)?|panic|unreachable)$/;
+const ASSERT = /^(?:assert(?:_eq|_ne)?|debug_assert(?:_eq|_ne)?|panic|unreachable)$/;
 const CHECKER = /^(?:check|verify|expect|assert|ensure|validate|fail)/i;
-const EAGER_MACRO = /^(?:dbg|e?print(?:ln)?|format|vec)$/;
+const EAGER = new Set(['BinaryExpression', 'UnaryExpression', 'CastExpression', 'AssignmentExpression', 'CompoundAssignmentExpression', 'IndexExpression']);
+const EXIT = { kind: 'exit' };
+const expr = (n) => isName(n) || /(?:Expression|Block)$/.test(n.name) ||
+  ['MacroInvocation', 'GenericFunction', 'Boolean', 'Integer', 'String', 'RawString', 'ScopedIdentifier', 'FieldInitializer'].includes(n.name);
+const pattern = (n) => n?.name === 'BoundIdentifier' || n?.name === '_' || n?.name?.endsWith('Pattern');
 
-// Macro input is a token tree. Only inspect arguments of macros known to evaluate them.
-function opaqueMacroEnd(src, i) {
-  const { words, pairs } = src;
-  if (words[i + 1] !== '!' || !IDENT.test(words[i] || '') || EAGER_MACRO.test(words[i])) return i;
-  return pairs[words[i] === 'macro_rules' ? i + 3 : i + 2] ?? i;
+function frame(outer, bindings = new Map(), itemFrame = false) { return { outer, bindings, itemFrame }; }
+
+function fieldType(type, name) {
+  const field = type?.fields?.get(name);
+  return field ? declaredType(field.file, field.type, field.scope, type) : null;
 }
 
-function moduleScope(unit, parent = null) {
-  return { kind: 'module', unit, parent, names: new Map(), imports: new Map(), globs: [] };
-}
-
-// A name is visible through its module, an explicit import/re-export or a glob. Unknown
-// external paths have no local definition. Keep glob collisions unresolved.
-function lookup(scope, name, visiting) {
-  const direct = scope.names.get(name);
-  if (direct) return direct;
-  const key = `${scope.id}:${name}`;
-  if (visiting.has(key)) return null;
-  visiting.add(key);
-  let found = null;
-  const alias = scope.imports.get(name);
-  if (alias) found = resolve(scope, alias, visiting);
-  else {
-    for (const glob of scope.globs) {
-      const from = resolve(scope, glob, visiting);
-      if (from?.kind !== 'module') continue;
-      const choice = lookup(from, name, visiting);
-      if (choice && found && choice !== found) { found = null; break; }
-      if (choice) found = choice;
+// Every pattern binding shadows the outer name, even when its type is unknown.
+function bind(file, node, val, env) {
+  if (!node) return;
+  if (node.name === 'BoundIdentifier') { env.bindings.set(text(file, node), val || null); return; }
+  if (node.name === 'StructPattern') {
+    for (const field of node.getChild('FieldPatternList')?.getChildren('FieldPattern') || []) {
+      const key = field.getChild('FieldIdentifier') || field.getChild('BoundIdentifier');
+      bind(file, children(field).find(pattern), fieldType(val, text(file, key)), env);
     }
+    return;
   }
-  visiting.delete(key);
-  return found;
+  const parts = children(node).filter(pattern);
+  parts.forEach((part, i) => {
+    const inner = node.name === 'TuplePattern' ? val?.elements?.[i] :
+      ['ReferencePattern', 'RefPattern', 'MutPattern'].includes(node.name) ? val : null;
+    bind(file, part, inner, env);
+  });
 }
 
-function resolve(scope, names, visiting = new Set()) {
-  if (!names.length) return null;
-  const [first, ...rest] = names;
-  let symbol;
-  if (first === 'crate') symbol = scope.unit.root;
-  else if (first === 'self') symbol = scope;
-  else if (first === 'super') symbol = scope.parent;
-  else if (first === scope.unit.libName && scope.unit.library) symbol = scope.unit.library.root;
-  else symbol = lookup(scope, first, visiting);
-  for (const name of rest) {
-    if (symbol?.kind === 'module') symbol = name === 'super' ? symbol.parent : lookup(symbol, name, visiting);
-    else if (symbol?.kind === 'type') symbol = symbol.methods.get(name);
-    else return null;
-  }
-  return symbol || null;
-}
-
-function register(fn, names, unit) {
-  let group = names.get(fn.name);
-  if (!group) {
-    group = { kind: 'function', unit, defs: [], dependents: [], proven: false };
-    names.set(fn.name, group);
-  }
-  if (group.kind !== 'function') return;
-  fn.group = group;
-  fn.locals = new Map();
-  fn.nested = new Map();
-  fn.closures = new Map();
-  group.defs.push(fn);
-  if (fn.isAsync) group.isAsync = true;
-  unit.functions.push(fn);
-}
-
-function collect(src, start, end, scope, dir, file, pending, owner = null) {
-  const { words, pairs } = src;
-  const unit = scope.unit;
-  let pathAttribute = null;
-  for (let i = start; i < end; i++) {
-    const word = words[i], name = words[i + 1];
-    if (word === '#' && name === '[' && pairs[i + 1] !== undefined) {
-      if (words[i + 2] === 'path' && words[i + 3] === '=' && /^"[^"]+"$/.test(words[i + 4])) {
-        pathAttribute = words[i + 4].slice(1, -1);
-      }
-      i = pairs[i + 1];
-      continue;
-    }
-    if (word === 'mod' && IDENT.test(name || '')) {
-      const child = moduleScope(unit, scope);
-      child.id = `${scope.id}::${name}`;
-      scope.names.set(name, child);
-      if (words[i + 2] === '{' && pairs[i + 2] !== undefined) {
-        collect(src, i + 3, pairs[i + 2], child, path.join(dir, name), file, pending);
-        i = pairs[i + 2];
-      } else if (words[i + 2] === ';') {
-        const candidates = pathAttribute ? [path.join(path.dirname(file), pathAttribute)] :
-          [path.join(dir, `${name}.rs`), path.join(dir, name, 'mod.rs')];
-        const target = candidates.find((candidate) => unit.ctx.headFiles.has(candidate));
-        if (target) pending.push({ file: target, scope: child, dir: path.join(dir, name) });
-      }
-      pathAttribute = null;
-    } else if (word === 'struct' || word === 'enum') {
-      if (IDENT.test(name || '')) scope.names.set(name, { kind: 'type', unit, methods: new Map() });
-    } else if (word === 'use') {
-      const stop = words.indexOf(';', i + 1);
-      if (stop < 0 || stop >= end) continue;
-      imports(words, i + 1, stop, (alias, parts) => {
-        if (alias === '*') scope.globs.push(parts.slice(0, -1));
-        else scope.imports.set(alias, parts);
-      });
-      i = stop;
-    } else if (word === 'impl') {
-      const body = itemEnd(src, i + 1, end);
-      if (words[body] !== '{' || pairs[body] === undefined) continue;
-      let target = afterAngles(src, i + 1, body);
-      // impl Trait for Type. A where-clause's higher-ranked for<'a> names no target.
-      for (let j = target; j < body && words[j] !== 'where'; j++) {
-        if (words[j] === '<') j = afterAngles(src, j, body) - 1;
-        else if (words[j] === 'for') { target = j + 1; break; }
-      }
-      collect(src, body + 1, pairs[body], scope, dir, file, pending, typeAt(words, target));
-      i = pairs[body];
-    } else if (word === 'fn') {
-      const fn = functionAt(src, i, end);
-      if (!fn) continue;
-      fn.scope = scope;
-      fn.file = file;
-      if (owner) unit.methods.push({ fn, owner });
-      else register(fn, scope.names, unit);
-      unit.byFile.get(file).set(fn.line, fn);
-      i = fn.end;
-    } else if (pairs[i] > i) i = pairs[i];
-  }
-}
-
-function localType(fn, names) {
-  const type = names[0] === 'Self' ? fn.owner : resolve(fn.scope, names);
-  return type?.kind === 'type' ? type : null;
-}
-
-function resultType(symbol) {
-  if (symbol?.kind === 'type') return symbol;
-  if (symbol?.kind !== 'function') return null;
-  let result = null;
-  for (const fn of symbol.defs) {
-    const type = localType(fn, fn.returns);
-    if (!type || (result && result !== type)) return null;
-    result = type;
-  }
-  return result;
-}
-
-function callValue(symbol) {
-  return symbol?.isAsync ? { kind: 'future', body: symbol } : resultType(symbol);
-}
-
-function nameStart(words, i) {
-  while (i >= 2 && words[i - 1] === '::' && IDENT.test(words[i - 2])) i -= 2;
-  return i;
+function onlyItems(env) {
+  if (!env) return null;
+  const outer = onlyItems(env.outer);
+  return env.itemFrame ? frame(outer, env.bindings, true) : outer;
 }
 
 function analyze(fn) {
-  const { words, pairs } = fn.src;
-  const scopes = [...(fn.captured || []), new Map()];
-  const callResults = new Map();
-  fn.calls = new Set();
-  const variable = (name) => {
-    for (let i = scopes.length - 1; i >= 0; i--) if (scopes[i].has(name)) return scopes[i].get(name);
-    return undefined;
-  };
-  function binding(names) {
-    if (names.length === 1) {
-      const value = variable(names[0]);
-      if (value !== undefined) return value;
-      for (let outer = fn; outer; outer = outer.parent) {
-        if (outer.locals.has(names[0])) return outer.locals.get(names[0]);
+  const scope = fn.scope;
+  function binding(parts, env) {
+    if (!parts.length) return null;
+    for (let at = env; at; at = at.outer) {
+      if (!at.bindings.has(parts[0])) continue;
+      return parts.slice(1).reduce((sym, name) => member(sym, name), at.bindings.get(parts[0]));
+    }
+    if (parts[0] === 'Self' && fn.owner) return parts.slice(1).reduce((sym, name) => member(sym, name), fn.owner);
+    return resolve(scope, parts);
+  }
+  function params(file, list, env, args) {
+    for (const [i, p] of (list?.getChildren('Parameter') || []).entries()) {
+      const type = p.getChild(':')?.nextSibling;
+      bind(file, children(p).find(pattern), type ? declaredType(file, type, scope, fn.owner) : args[i], env);
+    }
+  }
+  function call(callee, args) {
+    if (callee?.kind === 'closure') {
+      const env = frame(callee.env);
+      params(callee.file, callee.node.getChild('ParamList'), env, args);
+      const body = callee.node.lastChild;
+      if (callee.node.getChild('async')) return { kind: 'future', body, env, file: callee.file };
+      return value(body, env, callee.file);
+    }
+    if (callee?.kind !== 'function') return callee?.kind === 'type' ? callee : null;
+    if (callee.async) return { kind: 'future', callee };
+    fn.calls.add(callee);
+    return resultType(callee);
+  }
+  function resultType(group) {
+    const types = group.defs.map((d) => declaredType(d.file, d.returns, d.scope, d.owner));
+    return types[0] && types.every((t) => t === types[0]) ? types[0] : null;
+  }
+  function block(node, outer, file) {
+    const statements = children(node).map((n) => n.name === 'AttributeItem' ? n.lastChild : n);
+    const declarations = frame(outer, new Map(), true);
+    for (const item of statements) {
+      if (item.name === 'FunctionItem') {
+        const local = functionItem(file, item, scope);
+        local.env = onlyItems(declarations);
+        register(local, declarations.bindings); // Rust items are visible throughout their declaring block.
+      } else if (item.name === 'UseDeclaration') {
+        imports(file, item, (name, parts) => { if (name !== '*') declarations.bindings.set(name, binding(parts, outer)); });
       }
     }
-    if (names[0] === 'Self' && fn.owner) return names.length === 1 ? fn.owner : fn.owner.methods.get(names[1]);
-    return resolve(fn.scope, names);
+    let env = declarations, last = null;
+    for (const statement of statements) {
+      if (statement.name === 'LetDeclaration') {
+        const next = frame(env);
+        const typed = statement.getChild(':')?.nextSibling;
+        const initial = value(statement.getChild('=')?.nextSibling, env, file);
+        bind(file, children(statement).find(pattern), typed ? declaredType(file, typed, scope, fn.owner) : initial, next);
+        env = next; // closures retain the bindings from their point of declaration
+      } else if (statement.name === 'ExpressionStatement' || expr(statement)) {
+        last = value(statement, env, file);
+        if (last === EXIT) break;
+      }
+    }
+    return last;
   }
-  function receiver(i) {
-    if (callResults.has(i)) return callResults.get(i);
-    if (words[i] === ')') {
-      const open = pairs[i];
-      const inner = open + 1;
-      // A parenthesized closure or future is still the same value. A tuple isn't.
-      if (fn.nested.get(inner) === i - 1 || (inner === i - 1 && IDENT.test(words[inner]))) return receiver(i - 1);
+  function macro(node, env, file) {
+    const name = names(file, node.firstChild).at(-1);
+    if (ASSERT.test(name)) { fn.direct = true; return null; }
+    if (name === 'bail' || name === 'ensure') { fn.handlesError = true; return null; }
+    if (!['vec', 'dbg', 'format', 'print', 'println', 'eprint', 'eprintln'].includes(name)) return null;
+    // Rust macros take opaque tokens. Only these known macros evaluate them as expressions.
+    const tokens = children(node).find((p) => p.name.endsWith('Tokens'));
+    if (!tokens) return null;
+    const inner = file.source.slice(tokens.from + 1, tokens.to - 1);
+    const source = sourceFile(file.name, `fn _m() { let _ = ${name === 'vec' ? `[${inner}]` : `(${inner})`}; }`);
+    const parsed = source.tree.getChild('FunctionItem')?.getChild('Block')?.getChild('LetDeclaration')?.getChild('=')?.nextSibling;
+    return value(parsed, env, source);
+  }
+  function invocation(node, env, file) {
+    const args = children(node.getChild('ArgList')).filter(expr);
+    let target = node.firstChild;
+    if (target.name === 'GenericFunction') target = target.firstChild;
+    if (target.name === 'FieldExpression') {
+      const recv = value(target.firstChild, env, file), name = text(file, target.lastChild);
+      const values = args.map((a) => value(a, env, file));
+      if (recv?.methods?.has(name)) return call(recv.methods.get(name), values);
+      if (recv?.kind === 'sequence' && ['iter', 'iter_mut', 'into_iter'].includes(name)) return { ...recv, kind: 'iterator' };
+      if (recv?.kind === 'iterator') {
+        if (name === 'into_iter') return recv;
+        if (name === 'map') return { ...recv, maps: [...(recv.maps || []), values[0]] };
+        if (name === 'for_each' && !recv.empty) {
+          const element = (recv.maps || []).reduce((v, f) => call(f, [v]), recv.element);
+          call(values[0], [element]);
+        }
+      }
+      if (name === 'expect' || name === 'unwrap') fn.direct = true;
+      else if (!recv && CHECKER.test(name)) fn.namedChecker = true;
       return null;
     }
-    if (!IDENT.test(words[i] || '')) return null;
-    return binding(pathAt(words, nameStart(words, i)).names);
+    const callee = value(target, env, file), parts = names(file, target);
+    const values = args.map((a) => value(a, env, file));
+    if (!callee && ['std::iter::once', 'core::iter::once'].includes(parts.join('::'))) return { kind: 'iterator', element: values[0] };
+    if (!callee && CHECKER.test(parts.at(-1) || '')) fn.namedChecker = true;
+    return call(callee, values);
   }
-  function initializer(i) {
-    if (words[i] === '&') i++;
-    if (words[i] === 'mut') i++;
-    if (fn.closures.has(i)) {
-      const child = fn.closures.get(i);
-      if (words[fn.nested.get(i) + 1] !== ';') return null;
-      return child.block ? callValue(child.group) : child.group;
-    }
-    const first = pathAt(words, i);
-    let value = binding(first.names);
-    i = first.end;
-    if (words[i] === '::' && words[i + 1] === '<') i = afterAngles(fn.src, i + 1, fn.end);
-    if (words[i] === '(' && pairs[i] !== undefined) { value = callValue(value); i = pairs[i] + 1; }
-    else if (words[i] === '{' && pairs[i] !== undefined) i = pairs[i] + 1;
-    while (words[i] === '.' && words[i + 2] === '(' && pairs[i + 2] !== undefined) {
-      value = value?.kind === 'type' ? callValue(value.methods.get(words[i + 1])) : null;
-      i = pairs[i + 2] + 1;
-    }
-    if (words[i] === '.' && words[i + 1] === 'await') {
-      value = value?.kind === 'future' ? resultType(value.body) : null;
-      i += 2;
-    }
-    // An unknown continuation can change the type of the entire expression.
-    return words[i] === ';' ? value : null;
+  function condition(node, env, file) {
+    if (node?.name !== 'LetDeclaration') { value(node, env, file); return env; }
+    const child = frame(env);
+    bind(file, children(node).find(pattern), value(node.getChild('=')?.nextSibling, env, file), child);
+    return child;
   }
-  function invoke(called, args) {
-    if (called?.kind === 'function' && !called.isAsync) fn.calls.add(called);
-    if (pairs[args] !== undefined) callResults.set(pairs[args], callValue(called));
-  }
-  if (fn.owner) scopes.at(-1).set('self', fn.owner);
-  for (let i = fn.args + 1; i < (fn.argsEnd ?? pairs[fn.args]); i++) {
-    if (IDENT.test(words[i]) && words[i + 1] === ':') scopes.at(-1).set(words[i], localType(fn, typeAt(words, i + 2)));
-  }
-  for (let i = fn.body + 1; i < fn.end; i++) {
-    const word = words[i];
-    if (fn.nested.has(i)) {
-      const closure = fn.closures.get(i);
-      if (closure) {
-        closure.captured = scopes.map((scope) => new Map(scope));
-        callResults.set(fn.nested.get(i), closure.block ? callValue(closure.group) : closure.group);
+  function value(node, env, file) {
+    if (!node || node.type.isError) return null;
+    if (isName(node) || node.name === 'ScopedIdentifier') return binding(names(file, node), env);
+    const parts = children(node), expressions = () => parts.filter(expr);
+    switch (node.name) {
+      case 'Block': return block(node, env, file);
+      case 'ExpressionStatement': case 'ParenthesizedExpression': case 'ReferenceExpression':
+        return value(expressions()[0], env, file);
+      case 'CallExpression': return invocation(node, env, file);
+      case 'FieldExpression': return fieldType(value(node.firstChild, env, file), text(file, node.lastChild));
+      case 'StructExpression': {
+        for (const field of node.getChild('FieldInitializerList')?.getChildren('FieldInitializer') || []) {
+          value(field.getChild(':')?.nextSibling, env, file);
+        }
+        return binding(names(file, node.firstChild), env);
       }
-      i = fn.nested.get(i);
-      continue;
-    }
-    if (words[i + 1] === '!') {
-      if (ASSERT_MACRO.test(word)) fn.direct = true;
-      if (word === 'bail' || word === 'ensure') fn.handlesError = true;
-      const end = opaqueMacroEnd(fn.src, i);
-      if (end > i) { i = end; continue; }
-    }
-    if (word === '{') { scopes.push(new Map()); continue; }
-    if (word === '}') { scopes.pop(); continue; }
-    if (word === 'await' && words[i - 1] === '.') {
-      const future = receiver(i - 2);
-      if (future?.kind === 'future') {
-        fn.calls.add(future.body);
-        callResults.set(i, resultType(future.body));
+      case 'MacroInvocation': return macro(node, env, file);
+      case 'ClosureExpression': return { kind: 'closure', node, env, file };
+      case 'AsyncBlock': return { kind: 'future', body: node.getChild('Block'), env, file };
+      case 'AwaitExpression': {
+        const future = value(node.firstChild, env, file);
+        if (future?.kind !== 'future') return null;
+        if (!future.callee) return value(future.body, future.env, future.file);
+        fn.calls.add(future.callee);
+        return resultType(future.callee);
       }
-      continue;
-    }
-    if (word === '(' && words[i - 1] === ')') {
-      const called = receiver(i - 1);
-      if (called?.kind === 'function') invoke(called, i);
-    }
-    if (word === 'use') {
-      const stop = words.indexOf(';', i + 1);
-      if (stop > i && stop < fn.end) {
-        imports(words, i + 1, stop, (alias, names) => {
-          if (alias !== '*') scopes.at(-1).set(alias, binding(names));
-        });
-        i = stop;
+      case 'TryExpression': fn.handlesError = true; return value(node.firstChild, env, file);
+      case 'TupleExpression': return { kind: 'tuple', elements: expressions().map((n) => value(n, env, file)) };
+      case 'ArrayExpression': {
+        const entries = expressions(), values = entries.map((e) => value(e, env, file));
+        const repeat = node.getChild(';')?.nextSibling;
+        return { kind: 'sequence', element: repeat || values.every((v) => v === values[0]) ? values[0] : null,
+          empty: repeat ? text(file, repeat) === '0' : entries.length === 0 };
       }
-      continue;
+      case 'RangeExpression': {
+        const ends = expressions();
+        ends.forEach((n) => value(n, env, file));
+        const integers = ends.length === 2 && ends.every((n) => n.name === 'Integer');
+        return { kind: 'iterator', empty: integers && (node.getChild('..=') ? Number(text(file, ends[0])) > Number(text(file, ends[1])) :
+          Number(text(file, ends[0])) >= Number(text(file, ends[1]))) };
+      }
+      case 'ForExpression': {
+        const iterable = value(node.getChild('in')?.nextSibling, env, file), inner = frame(env);
+        bind(file, parts.find(pattern), iterable?.element, inner);
+        if (!iterable?.empty) value(node.getChild('Block'), inner, file);
+        return null;
+      }
+      case 'MatchExpression': {
+        const subject = value(node.getChild('match')?.nextSibling, env, file);
+        for (const arm of node.getChild('MatchBlock')?.getChildren('MatchArm') || []) {
+          const inner = frame(env);
+          bind(file, children(arm).find(pattern), subject, inner);
+          value(children(arm.getChild('Guard')).find(expr), inner, file);
+          value(arm.getChild('=>')?.nextSibling, inner, file);
+        }
+        return null;
+      }
+      case 'WhileExpression': case 'IfExpression': {
+        const test = node.firstChild.nextSibling, inner = condition(test, env, file);
+        if (text(file, test) !== 'false') value(node.getChild('Block'), inner, file);
+        if (text(file, test) !== 'true') value(node.getChild('else')?.nextSibling, env, file);
+        return null;
+      }
+      case 'LoopExpression': return value(node.getChild('Block'), env, file);
+      case 'ReturnExpression': case 'BreakExpression': case 'ContinueExpression':
+        expressions().forEach((n) => value(n, env, file));
+        return EXIT;
+      default:
+        if (EAGER.has(node.name)) expressions().forEach((n) => value(n, env, file));
+        return null;
     }
-    if (word === 'let') {
-      const pos = words[i + 1] === 'mut' ? i + 2 : i + 1;
-      if (!IDENT.test(words[pos] || '')) continue;
-      let type = null;
-      if (words[pos + 1] === ':') type = localType(fn, typeAt(words, pos + 2));
-      if (words[pos + 1] === '=') type = initializer(pos + 2);
-      scopes.at(-1).set(words[pos], type);
-      continue;
-    }
-    if (word === '?') fn.handlesError = true;
-    if (!IDENT.test(word)) continue;
-    let args = i + 1;
-    if (words[args] === '::' && words[args + 1] === '<') args = afterAngles(fn.src, args + 1, fn.end);
-    if (words[args] !== '(') continue;
-    const first = nameStart(words, i);
-    let called;
-    if (words[first - 1] === '.') {
-      const type = receiver(first - 2);
-      called = type?.kind === 'type' ? type.methods.get(word) : null;
-      if (!called && (word === 'expect' || word === 'unwrap')) fn.direct = true;
-    } else called = binding(pathAt(words, first).names);
-    if (!called && CHECKER.test(word)) fn.namedChecker = true;
-    invoke(called, args);
   }
+  const env = frame(fn.env);
+  if (fn.owner) env.bindings.set('self', fn.owner);
+  params(fn.file, fn.params, env, []);
+  value(fn.body, env, fn.file);
 }
 
-// Propagate each proof along its callers once. Multiple definitions of the same symbol
-// (cfg choices or competing trait implementations) must all be able to fail.
+// An unresolved or ambiguous symbol supplies no proof until every matching definition
+// can fail. Each proven symbol wakes its callers once, independent of declaration order.
 function prove(unit) {
   const queue = [];
   function mark(fn) {
     if (fn.proven) return;
     fn.proven = true;
-    if (--fn.group.remaining === 0) {
-      fn.group.proven = true;
-      queue.push(fn.group);
-    }
+    if (--fn.group.remaining === 0) { fn.group.proven = true; queue.push(fn.group); }
   }
+  for (const fn of unit.functions) analyze(fn); // includes the local items collected from function blocks
   for (const fn of unit.functions) {
     fn.group.remaining = fn.group.defs.length;
-    analyze(fn);
     for (const callee of fn.calls) if (callee.unit === unit) callee.dependents.push(fn);
   }
-  for (const fn of unit.functions) {
-    if (fn.direct || [...fn.calls].some((callee) => callee.proven)) mark(fn);
-  }
+  for (const fn of unit.functions) if (fn.direct || [...fn.calls].some((c) => c.proven)) mark(fn);
   for (let i = 0; i < queue.length; i++) for (const caller of queue[i].dependents) mark(caller);
-}
-
-function deferredAt(fn, i) {
-  const { words, pairs } = fn.src;
-  let mark = i;
-  const isAsync = words[mark] === 'async';
-  if (isAsync) mark++;
-  if (words[mark] === 'move') mark++;
-  const common = { src: fn.src, scope: fn.scope, parent: fn, owner: fn.owner, returns: [], isAsync };
-  if (isAsync && words[mark] === '{' && pairs[mark] !== undefined) {
-    return { ...common, name: '<async block>', block: true, args: i, argsEnd: i, body: mark, end: pairs[mark], last: pairs[mark] };
-  }
-  if (words[mark] !== '||' && words[mark] !== '|') return null;
-  // Distinguish an expression-start closure from the operators in a || b and a | b.
-  if (!['=', '(', '[', '{', ',', '=>', ';', 'return'].includes(words[i - 1])) return null;
-  const argsEnd = words[mark] === '||' ? mark : words.indexOf('|', mark + 1);
-  if (argsEnd < mark || argsEnd >= fn.end) return null;
-  let start = argsEnd + 1;
-  if (words[start] === '->') start = itemEnd(fn.src, start + 1, fn.end);
-  let end = start;
-  const braced = words[start] === '{';
-  if (braced) end = pairs[start];
-  else while (end < fn.end && ![',', ';', ')', ']', '}'].includes(words[end])) end = pairs[end] > end ? pairs[end] + 1 : end + 1;
-  if (end === undefined) return null;
-  return { ...common, name: '<closure>', args: mark, argsEnd, body: braced ? start : argsEnd, end, last: braced ? end : end - 1 };
-}
-
-function localItems(fn, unit) {
-  const { words } = fn.src;
-  for (let i = fn.body + 1; i < fn.end; i++) {
-    const macroEnd = opaqueMacroEnd(fn.src, i);
-    if (macroEnd > i) { i = macroEnd; continue; }
-    if (words[i] === 'fn') {
-      const child = functionAt(fn.src, i, fn.end);
-      if (!child) continue;
-      child.scope = fn.scope;
-      child.parent = fn;
-      fn.nested.set(i, child.end);
-      register(child, fn.locals, unit);
-      i = child.end;
-    } else if (['async', 'move', '||', '|'].includes(words[i])) {
-      const child = deferredAt(fn, i);
-      if (!child) continue;
-      register(child, new Map(), unit);
-      fn.closures.set(i, child);
-      fn.nested.set(i, child.last);
-      i = child.last;
-    }
-  }
-}
-
-function readUnit(ctx, entry, libName, library) {
-  const unit = { ctx, libName, library, functions: [], methods: [], byFile: new Map() };
-  unit.root = moduleScope(unit);
-  unit.root.id = entry;
-  let pending = [{ file: entry, scope: unit.root, dir: path.dirname(entry) }];
-  while (pending.length) {
-    const batch = pending.filter(({ file }) => !unit.byFile.has(file) && ctx.kindOf(file) !== 'vendor');
-    pending = [];
-    const texts = ctx.headReader.readMany(batch.map((item) => item.file));
-    batch.forEach(({ file, scope, dir }, index) => {
-      if (unit.byFile.has(file) || texts[index] === null) return;
-      unit.byFile.set(file, new Map());
-      const src = rustTokens(texts[index]);
-      collect(src, 0, src.words.length, scope, dir, file, pending);
-    });
-  }
-  for (const { fn, owner } of unit.methods) {
-    fn.owner = localType(fn, owner);
-    if (fn.owner?.unit === unit) register(fn, fn.owner.methods, unit);
-  }
-  // Declaring a local function or assigning a closure doesn't execute its body.
-  for (const fn of unit.functions) localItems(fn, unit);
-  prove(unit);
   return unit;
 }
 
@@ -413,7 +268,7 @@ function libraryTarget(ctx, manifest) {
   }
   const name = (fields.get('lib.name') || fields.get('package.name') || '').replace(/-/g, '_');
   const entry = path.join(path.dirname(manifest), fields.get('lib.path') || 'src/lib.rs');
-  return { name, unit: ctx.headFiles.has(entry) ? readUnit(ctx, entry, name, null) : null };
+  return { name, unit: ctx.headFiles.has(entry) ? prove(items(ctx, entry, name, null)) : null };
 }
 
 function rustTestHelpers(ctx) {
@@ -422,11 +277,11 @@ function rustTestHelpers(ctx) {
     if (!targets.has(file)) {
       const manifest = manifestOf(file, ctx.headFiles);
       if (manifest && !libraries.has(manifest)) libraries.set(manifest, libraryTarget(ctx, manifest));
-      const library = libraries.get(manifest);
-      targets.set(file, library?.unit?.byFile.has(file) ? library.unit : readUnit(ctx, file, library?.name, library?.unit));
+      const lib = libraries.get(manifest);
+      targets.set(file, lib?.unit?.byFile.has(file) ? lib.unit : prove(items(ctx, file, lib?.name, lib?.unit)));
     }
     const fn = targets.get(file).byFile.get(file)?.get(line);
-    return Boolean(fn?.proven || fn?.namedChecker || fn?.handlesError);
+    return Boolean(fn?.proven || fn?.handlesError || fn?.namedChecker);
   };
 }
 

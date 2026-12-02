@@ -23,9 +23,11 @@
     "duplicate-code"
   ],
   "scripts": {
-    "test": "jest && node --test tests/authorized-execution.cjs"
+    "test": "node scripts/sync-rust-parser.js --check && jest && node --test tests/authorized-execution.cjs",
+    "sync:rust-parser": "node scripts/sync-rust-parser.js"
   },
   "devDependencies": {
+    "@lezer/rust": "1.0.3",
     "jest": "^30.5.2"
   },
   "overrides": {
