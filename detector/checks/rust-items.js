@@ -39,6 +39,15 @@ function children(node) {
 }
 
 const text = (file, node) => node ? file.source.slice(node.from, node.to).replace(/^r#(?=[\w])/, '') : '';
+function macroDefinition(node) {
+  const rules = node.getChildren('MacroRule');
+  const discards = rules.length > 0 && rules.every((rule) => {
+    const body = children(rule).at(-1);
+    const parts = children(body).slice(1, -1);
+    return !parts.length || (parts.length === 1 && parts[0].name === 'ParenthesizedTokens' && children(parts[0]).length === 2);
+  });
+  return { kind: discards ? 'discard-macro' : 'opaque-macro' };
+}
 const isName = (n) => /^(?:Identifier|TypeIdentifier|ScopeIdentifier|BoundIdentifier|self|super|crate)$/.test(n?.name);
 const isType = (n) => n?.name === 'TypeIdentifier' || n?.name?.endsWith('Type') || n?.name === 'ScopedTypeIdentifier';
 
@@ -215,7 +224,7 @@ function collect(list, file, scope, dir, pending, owner = null) {
     } else if (node.name === 'UseDeclaration') {
       imports(file, node, (name, parts) => name === '*' ? scope.globs.push(parts) : scope.imports.set(name, parts));
     } else if (node.name === 'MacroDefinition') {
-      scope.macros.set(text(file, node.getChild('Identifier')), { kind: 'opaque-macro' });
+      scope.macros.set(text(file, node.getChild('Identifier')), macroDefinition(node));
     } else if (node.name === 'MacroInvocation') {
       const wrapper = names(file, node.firstChild).join('::');
       if (['proptest', 'proptest::proptest', 'cfg_if', 'cfg_if::cfg_if', 'paste', 'paste::paste'].includes(wrapper)
@@ -256,4 +265,4 @@ function items(ctx, entry, libName, library, unknownRoot = false) {
   return unit;
 }
 
-module.exports = { children, text, names, isName, isType, imports, member, resolve, declaredType, functionItem, register, items, sourceFile };
+module.exports = { children, text, names, isName, isType, imports, member, resolve, declaredType, functionItem, register, items, sourceFile, macroDefinition };

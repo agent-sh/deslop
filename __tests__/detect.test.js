@@ -733,6 +733,12 @@ impl Sink { pub fn for_each<F: FnMut(())>(&self, _visit: F) {} }
       ['pretty_eq', 'pretty_assertions::assert_eq!(2, 3);'],
       ['pretty_alias', 'pretty_eq!(2, 3);'],
       ['unknown_assert_macro', 'external_checks::assert_ok!(read());', 'review'],
+      ['match_subject', 'let _ = matches!(read().unwrap(), 1);'],
+      ['match_plain', 'let _ = matches!(1, 1);', 'high'],
+      ['write_argument', 'let _ = write!(sink, "{}", read().unwrap());'],
+      ['tokens_not_evaluated', 'let _ = stringify!(read().unwrap());', 'high'],
+      ['unknown_plain_macro', 'external::instrument!(read().unwrap());', 'review'],
+      ['local_macro_with_code', '{ macro_rules! check { () => { signal() } } check!(); }', 'review'],
       ['shadowed_macro', '{ macro_rules! assert_ok { ($v:expr) => { () } } assert_ok!(signal()); }', 'high'],
       ['select_race', 'tokio::select! { _ = later() => signal(), _ = later() => panic!("timeout"), }', 'review'],
     ];

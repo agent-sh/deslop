@@ -1,7 +1,7 @@
 'use strict';
 
 const path = require('node:path').posix;
-const { children, text, names, isName, isType, imports, member, resolve, declaredType, functionItem, register, items, sourceFile } = require('./rust-items');
+const { children, text, names, isName, isType, imports, member, resolve, declaredType, functionItem, register, items, sourceFile, macroDefinition } = require('./rust-items');
 
 const ASSERT = /^(?:assert(?:_eq|_ne)?|debug_assert(?:_eq|_ne)?|panic|unreachable)$/;
 const CHECKER = /^(?:check|verify|expect|assert|ensure|validate|fail)/i;
@@ -239,7 +239,7 @@ function analyze(fn, useParameter, onUse) {
         env = next; // closures retain the bindings from their point of declaration
       } else if (statement.name === 'MacroDefinition') {
         env = frame(env);
-        env.macros.set(text(file, statement.getChild('Identifier')), { kind: 'opaque-macro' });
+        env.macros.set(text(file, statement.getChild('Identifier')), macroDefinition(statement));
       } else if (statement.name === 'ExpressionStatement' || expr(statement)) {
         const tail = statement === statements.at(-2) && !statement.getChild(';');
         last = value(statement, env, file, tail ? expected : null);
@@ -250,7 +250,8 @@ function analyze(fn, useParameter, onUse) {
   }
   function macro(node, env, file) {
     const path = names(file, node.firstChild), name = path.at(-1), symbol = binding(path, env, 'macros');
-    if (symbol?.kind === 'opaque-macro') return null;
+    if (symbol?.kind === 'discard-macro') return null;
+    if (symbol?.kind === 'opaque-macro') { evidence.needsReview = true; return null; }
     const primary = path.filter(Boolean)[0], pathLength = path.filter(Boolean).length;
     const standard = path.length === 1 || (['std', 'core', 'alloc'].includes(primary) && binding([primary], env, 'types')?.kind === 'external');
     if ((standard && pathLength <= 2 && (ASSERT.test(name) || name === 'assert_matches')) || symbol?.kind === 'assert-macro') {
@@ -294,9 +295,22 @@ function analyze(fn, useParameter, onUse) {
       const end = arrows[1]?.prevSibling?.prevSibling?.from ?? tokens.to - 1;
       return evaluated(file.source.slice(first.to, end).replace(/,\s*$/, ''), local);
     }
-    // Other macros take opaque tokens. Only these standard macros evaluate expressions.
-    if (!standard || !['vec', 'dbg', 'format', 'print', 'println', 'eprint', 'eprintln'].includes(name)) return null;
-    return evaluated(name === 'vec' ? `[${inner}]` : `(${inner})`);
+    if (standard && pathLength <= 2) {
+      if (name === 'matches') {
+        const parts = children(tokens).slice(1, -1);
+        const comma = parts.find((part) => part.name === ',');
+        if (comma) evaluated(file.source.slice(tokens.from + 1, comma.from));
+        const guard = parts.find((part) => text(file, part) === 'if' && comma && part.from > comma.to);
+        if (guard) possible(() => evaluated(file.source.slice(guard.to, tokens.to - 1).replace(/,\s*$/, '')));
+        return null;
+      }
+      if (['vec', 'dbg', 'format', 'format_args', 'print', 'println', 'eprint', 'eprintln', 'write', 'writeln'].includes(name)) {
+        return evaluated(name === 'vec' ? `[${inner}]` : `(${inner})`);
+      }
+      if (['stringify', 'concat', 'cfg', 'env', 'option_env', 'line', 'file', 'column', 'module_path', 'include_str', 'include_bytes'].includes(name)) return null;
+    }
+    evidence.needsReview = true;
+    return null;
   }
   function elementOf(iterable) {
     if (iterable?.empty) return null;
