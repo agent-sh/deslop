@@ -6,7 +6,6 @@ const { rustTestHelpers } = require('./rust-test-helpers');
 const ASSERT = {
   js: /\b(expect|assert(\.\w+)?|should|t\.(is|ok|equal|deepEqual|throws|true|false|fail|plan|snapshot|not\w*|regex)|chai|sinon\.assert)\b|\.(toBe|toEqual|toThrow|rejects|resolves)\b/,
   py: /\b(assert|self\.assert\w*|pytest\.(raises|fail|approx)|self\.fail|raise)\b/,
-  rust: /\b(assert(_eq|_ne)?!|debug_assert\w*!|panic!|unreachable!|\.unwrap\(\)|\.expect\(|matches!|\?\s*;|bail!|ensure!)/,
   go: /\b(t\.(Error|Errorf|Fatal|Fatalf|Fail|FailNow)|assert\.|require\.)/,
 };
 const TEST_START = {
@@ -55,7 +54,7 @@ module.exports = {
   scopes: ['diff', 'repo'],
   run(ctx) {
     const items = [];
-    const rustHelper = rustTestHelpers(ctx, ASSERT.rust);
+    const rustHelper = rustTestHelpers(ctx);
     for (const f of ctx.files) {
       if (f.kind !== 'test') continue;
       const l = lang(f.path);
@@ -70,11 +69,13 @@ module.exports = {
           items.push({ check: 'test-cannot-fail', severity: 'high', file: f.path, line: 1, excerpt: '(whole script)', message: 'prints a success marker but has no failing exit path (no exit 1, set -e or fail helper)' });
         }
       }
-      if (TEST_START[l] && ASSERT[l]) {
+      if (TEST_START[l]) {
         const helpers = new Set();
-        for (const ln of lines) {
-          const m = /^\s*(?:async\s+)?(?:def|function|fn)\s+([A-Za-z_]\w*)/.exec(ln) || /^\s*(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/.exec(ln);
-          if (m && !/^test/i.test(m[1])) helpers.add(m[1]);
+        if (l !== 'rust') {
+          for (const ln of lines) {
+            const m = /^\s*(?:async\s+)?(?:def|function|fn)\s+([A-Za-z_]\w*)/.exec(ln) || /^\s*(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/.exec(ln);
+            if (m && !/^test/i.test(m[1])) helpers.add(m[1]);
+          }
         }
         for (let i = 0; i < lines.length; i++) {
           if (!addedLines.has(i + 1) || !TEST_START[l].test(lines[i])) continue;
@@ -82,14 +83,14 @@ module.exports = {
           if (l === 'rust') {
             while (start < lines.length && !/\bfn\s+\w+/.test(lines[start])) start++;
             if (/#\[should_panic/.test(lines.slice(i, start + 1).join('\n'))) continue;
+            if (rustHelper(f.path, start + 1)) continue;
+          } else {
+            const b = body(lines, start, l);
+            if (ASSERT[l].test(b.split('\n').slice(l === 'py' ? 0 : 1).join('\n'))) continue;
+            if (/\b(check|verify|expect|assert|ensure|validate|fail)\w*\s*\(/i.test(b)) continue;
+            const inner = b.split('\n').slice(1).join('\n');
+            if ([...helpers].some((h) => new RegExp(`\\b${h}\\s*\\(`).test(inner))) continue;
           }
-          const b = body(lines, start, l);
-          if (ASSERT[l].test(b.split('\n').slice(l === 'py' ? 0 : 1).join('\n'))) continue;
-          // A helper may assert for the test: a call to a checker-named function or to any
-          // function this file defines counts.
-          if (/\b(check|verify|expect|assert|ensure|validate|fail)\w*\s*\(/i.test(b)) continue;
-          const inner = b.split('\n').slice(1).join('\n');
-          if (l === 'rust' ? rustHelper(f.path, b) : [...helpers].some((h) => new RegExp(`\\b${h}\\s*\\(`).test(inner))) continue;
           items.push({ check: 'test-cannot-fail', severity: 'high', file: f.path, line: i + 1, excerpt: lines[i].trim().slice(0, 160), message: 'test has no assertion, so it passes whatever the code does' });
         }
       }

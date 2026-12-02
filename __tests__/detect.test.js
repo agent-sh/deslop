@@ -372,6 +372,94 @@ fn no_check() { let p = Contrast; p.observe(2); }
     }
   });
 
+  test('Rust follows the called library symbol and executable assertions', () => {
+    const root = repo({
+      'Cargo.toml': '[package]\nname = "sample-kit"\nversion = "0.1.0"\nedition = "2021"\n',
+      'src/lib.rs': 'pub mod readings;\npub use readings::{Meter, order};\n',
+      'examples/demo.rs': 'fn order() {}\nfn main() { order(); }\n',
+      'src/readings.rs': `pub struct Meter;
+pub struct Log;
+impl Log { pub fn compare(&self) {} }
+impl Meter {
+    pub fn len(&self) -> usize { assert!(false); 1 }
+    pub fn compare(&self) { assert!(true); }
+    pub fn pair(&self, values: [u8; 2]) { assert_eq!(values[0], values[1]); }
+    pub fn ready(&self) -> bool { matches!(1, 1) }
+    pub fn idle(&self) { fn dormant() { assert!(false); } }
+    pub fn nested(&self) { fn invoked() { assert!(true); } invoked(); }
+    pub fn values(&self) -> Vec<u8> { vec![1] }
+    pub fn text(&self) { /* /* assert!(false); */ */ let _ = r##"anything.compare(); }"##; }
+}
+pub fn meter() -> Meter { Meter }
+pub fn drop(_v: Vec<u8>) { panic!(); }
+pub fn order() { assert!(true); }
+`,
+    }, {
+      'tests/behavior.rs': `use sample_kit::{Meter, readings::meter};
+#[test]
+fn collects_lengths() { let v = vec![1u8]; let _ = v.len(); }
+#[test]
+fn releases_value() { std::mem::drop(vec![1u8]); }
+#[test]
+fn discards_predicate() { let _ = Meter.ready(); }
+#[test]
+fn skips_local_item() { Meter.idle(); }
+#[test]
+fn prints_text() { Meter.text(); }
+#[test]
+fn compares_array() { Meter.pair([1, 1]); }
+#[test]
+fn compares_typed() { let m: Meter = meter(); m.compare(); }
+#[test]
+fn compares_inferred() { let m = meter(); m.compare(); }
+#[test]
+fn calls_local_item() { Meter.nested(); }
+#[test]
+fn calls_library() { sample_kit::order(); }
+#[test]
+fn closing_comment() {
+    // }
+    Meter.pair([1, 1]);
+}
+#[test]
+fn opening_comment() {
+    // {
+    let _ = 1;
+}
+#[test]
+fn next_test() { Meter.nested(); }
+#[test]
+fn collects_returned_lengths() { let values = meter().values(); let _ = values.len(); }
+#[test]
+fn stores_closure() { let pending = || Meter.compare(); std::mem::drop(pending); }
+#[test]
+fn invokes_closure() { let visit = || Meter.compare(); visit(); }
+#[test]
+fn imports_locally() { use sample_kit::Meter as Local; Local.pair([1, 1]); }
+`,
+    });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'tests/behavior.rs');
+      expect(rows.map((i) => i.line)).toEqual([2, 4, 6, 8, 10, 27, 34, 36]);
+    }
+  });
+
+  test('standalone Rust tests resolve asserting helpers from their own file', () => {
+    const root = repo({ 'README.md': 'Standalone test.\n' }, {
+      'tests/standalone.rs': `fn signal() { assert!(true); }
+fn record() {}
+#[test]
+fn tested() { signal(); }
+#[test]
+fn empty() { record(); }
+`,
+    });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail');
+      expect(rows.map((i) => i.line)).toEqual([5]);
+    }
+  });
+
   test('shell tests that can fail through errexit or a guarded marker are fine', () => {
     const root = repo({ 'README.md': 'x\n' }, {
       'tests/a.sh': '#!/bin/bash -e\nrun_thing\necho PASS\n',
