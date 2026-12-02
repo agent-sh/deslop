@@ -344,6 +344,34 @@ describe('tests', () => {
     expect(got.map((i) => i.line)).toEqual([4]);
   });
 
+  test('Rust integration tests can assert through methods defined elsewhere in the same crate', () => {
+    const root = repo({
+      'sample/Cargo.toml': '[package]\nname = "sample"\nversion = "0.1.0"\n',
+      'sample/src/lib.rs': `pub struct Contrast;
+impl Contrast {
+    pub fn order(&self, n: usize) { assert_eq!(n, 2); }
+    pub fn never(&self, n: usize) { self.order(n); }
+    pub fn observe(&self, n: usize) { let _ = n; }
+}
+`,
+      'other/Cargo.toml': '[package]\nname = "other"\nversion = "0.1.0"\n',
+      'other/src/lib.rs': 'pub fn observe() { assert!(false); }\n',
+    }, {
+      'sample/tests/schedules.rs': `use sample::Contrast;
+#[test]
+fn ordering() { let p = Contrast; p.order(2); }
+#[test]
+fn nested() { let p = Contrast; p.never(2); }
+#[test]
+fn no_check() { let p = Contrast; p.observe(2); }
+`,
+    });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'sample/tests/schedules.rs');
+      expect(rows.map((i) => i.line)).toEqual([6]);
+    }
+  });
+
   test('shell tests that can fail through errexit or a guarded marker are fine', () => {
     const root = repo({ 'README.md': 'x\n' }, {
       'tests/a.sh': '#!/bin/bash -e\nrun_thing\necho PASS\n',

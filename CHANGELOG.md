@@ -12,6 +12,8 @@
 - `detect.js --json` prints every finding unless `--max` is given; the default cap of 40 applies to the text listing. Every git, ripgrep and linter run goes through one wrapper: one that could not start, timed out, was killed or exited with an unexpected status (ripgrep's unreadable-file exit 2 included) is a detector error instead of an empty result. `version-mismatch` ignores manifests under test and fixture paths.
 
 ### Fixed
+
+- Recognize Rust integration tests that assert through helpers defined elsewhere in the same crate. Non-asserting helpers still produce a `test-cannot-fail` finding.
 - The detector excludes symlinked paths before every check, including agnix, and lists them under `skipped`. Neither internal nor external link targets are read; revision blobs, worktree files, parent directories and `.deslop.json` are covered. Confirmation preserves skipped-check notices and detector errors in fallback, dry-run and configuration-error output.
 - Confirmation reads Tower Crane `ladder.small` and inherits its default `harness`. A configured but unusable rung fails explicitly. Legacy `roles` files are refused.
 - A program that exits before reading all its input (a failing `git cat-file --batch-check`) is reported with its exit status, not as a broken pipe it could not run.

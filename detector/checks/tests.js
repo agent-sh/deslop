@@ -1,6 +1,7 @@
 'use strict';
 // Tests that cannot fail: no assertion, failures swallowed, or a script that always reports success.
 const { lang } = require('../files');
+const { rustTestHelpers } = require('./rust-test-helpers');
 
 const ASSERT = {
   js: /\b(expect|assert(\.\w+)?|should|t\.(is|ok|equal|deepEqual|throws|true|false|fail|plan|snapshot|not\w*|regex)|chai|sinon\.assert)\b|\.(toBe|toEqual|toThrow|rejects|resolves)\b/,
@@ -54,6 +55,7 @@ module.exports = {
   scopes: ['diff', 'repo'],
   run(ctx) {
     const items = [];
+    const rustHelper = rustTestHelpers(ctx, ASSERT.rust);
     for (const f of ctx.files) {
       if (f.kind !== 'test') continue;
       const l = lang(f.path);
@@ -87,7 +89,7 @@ module.exports = {
           // function this file defines counts.
           if (/\b(check|verify|expect|assert|ensure|validate|fail)\w*\s*\(/i.test(b)) continue;
           const inner = b.split('\n').slice(1).join('\n');
-          if ([...helpers].some((h) => new RegExp(`\\b${h}\\s*\\(`).test(inner))) continue;
+          if (l === 'rust' ? rustHelper(f.path, b) : [...helpers].some((h) => new RegExp(`\\b${h}\\s*\\(`).test(inner))) continue;
           items.push({ check: 'test-cannot-fail', severity: 'high', file: f.path, line: i + 1, excerpt: lines[i].trim().slice(0, 160), message: 'test has no assertion, so it passes whatever the code does' });
         }
       }
