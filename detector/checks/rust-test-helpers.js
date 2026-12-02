@@ -5,6 +5,14 @@ const { IDENT, rustTokens, afterAngles, pathAt, typeAt, itemEnd, functionAt, imp
 
 const ASSERT_MACRO = /^(?:assert(?:_eq|_ne)?|debug_assert(?:_eq|_ne)?|panic|unreachable)$/;
 const CHECKER = /^(?:check|verify|expect|assert|ensure|validate|fail)/i;
+const EAGER_MACRO = /^(?:dbg|e?print(?:ln)?|format|vec)$/;
+
+// Macro input is a token tree. Only inspect arguments of macros known to evaluate them.
+function opaqueMacroEnd(src, i) {
+  const { words, pairs } = src;
+  if (words[i + 1] !== '!' || !IDENT.test(words[i] || '') || EAGER_MACRO.test(words[i])) return i;
+  return pairs[words[i] === 'macro_rules' ? i + 3 : i + 2] ?? i;
+}
 
 function moduleScope(unit, parent = null) {
   return { kind: 'module', unit, parent, names: new Map(), imports: new Map(), globs: [] };
@@ -63,6 +71,7 @@ function register(fn, names, unit) {
   fn.nested = new Map();
   fn.closures = new Map();
   group.defs.push(fn);
+  if (fn.isAsync) group.isAsync = true;
   unit.functions.push(fn);
 }
 
@@ -144,6 +153,10 @@ function resultType(symbol) {
   return result;
 }
 
+function callValue(symbol) {
+  return symbol?.isAsync ? { kind: 'future', body: symbol } : resultType(symbol);
+}
+
 function nameStart(words, i) {
   while (i >= 2 && words[i - 1] === '::' && IDENT.test(words[i - 2])) i -= 2;
   return i;
@@ -170,26 +183,45 @@ function analyze(fn) {
     return resolve(fn.scope, names);
   }
   function receiver(i) {
-    if (words[i] === ')') return callResults.get(i) || null;
+    if (callResults.has(i)) return callResults.get(i);
+    if (words[i] === ')') {
+      const open = pairs[i];
+      const inner = open + 1;
+      // A parenthesized closure or future is still the same value. A tuple isn't.
+      if (fn.nested.get(inner) === i - 1 || (inner === i - 1 && IDENT.test(words[inner]))) return receiver(i - 1);
+      return null;
+    }
     if (!IDENT.test(words[i] || '')) return null;
     return binding(pathAt(words, nameStart(words, i)).names);
   }
   function initializer(i) {
     if (words[i] === '&') i++;
-    if (words[i] === 'mut' || words[i] === 'move') i++;
-    if (fn.closures.has(i)) return fn.closures.get(i).group;
+    if (words[i] === 'mut') i++;
+    if (fn.closures.has(i)) {
+      const child = fn.closures.get(i);
+      if (words[fn.nested.get(i) + 1] !== ';') return null;
+      return child.block ? callValue(child.group) : child.group;
+    }
     const first = pathAt(words, i);
     let value = binding(first.names);
     i = first.end;
     if (words[i] === '::' && words[i + 1] === '<') i = afterAngles(fn.src, i + 1, fn.end);
-    if (words[i] === '(' && pairs[i] !== undefined) { value = resultType(value); i = pairs[i] + 1; }
+    if (words[i] === '(' && pairs[i] !== undefined) { value = callValue(value); i = pairs[i] + 1; }
     else if (words[i] === '{' && pairs[i] !== undefined) i = pairs[i] + 1;
     while (words[i] === '.' && words[i + 2] === '(' && pairs[i + 2] !== undefined) {
-      value = value?.kind === 'type' ? resultType(value.methods.get(words[i + 1])) : null;
+      value = value?.kind === 'type' ? callValue(value.methods.get(words[i + 1])) : null;
       i = pairs[i + 2] + 1;
+    }
+    if (words[i] === '.' && words[i + 1] === 'await') {
+      value = value?.kind === 'future' ? resultType(value.body) : null;
+      i += 2;
     }
     // An unknown continuation can change the type of the entire expression.
     return words[i] === ';' ? value : null;
+  }
+  function invoke(called, args) {
+    if (called?.kind === 'function' && !called.isAsync) fn.calls.add(called);
+    if (pairs[args] !== undefined) callResults.set(pairs[args], callValue(called));
   }
   if (fn.owner) scopes.at(-1).set('self', fn.owner);
   for (let i = fn.args + 1; i < (fn.argsEnd ?? pairs[fn.args]); i++) {
@@ -199,12 +231,33 @@ function analyze(fn) {
     const word = words[i];
     if (fn.nested.has(i)) {
       const closure = fn.closures.get(i);
-      if (closure) closure.captured = scopes.map((scope) => new Map(scope));
+      if (closure) {
+        closure.captured = scopes.map((scope) => new Map(scope));
+        callResults.set(fn.nested.get(i), closure.block ? callValue(closure.group) : closure.group);
+      }
       i = fn.nested.get(i);
       continue;
     }
+    if (words[i + 1] === '!') {
+      if (ASSERT_MACRO.test(word)) fn.direct = true;
+      if (word === 'bail' || word === 'ensure') fn.handlesError = true;
+      const end = opaqueMacroEnd(fn.src, i);
+      if (end > i) { i = end; continue; }
+    }
     if (word === '{') { scopes.push(new Map()); continue; }
     if (word === '}') { scopes.pop(); continue; }
+    if (word === 'await' && words[i - 1] === '.') {
+      const future = receiver(i - 2);
+      if (future?.kind === 'future') {
+        fn.calls.add(future.body);
+        callResults.set(i, resultType(future.body));
+      }
+      continue;
+    }
+    if (word === '(' && words[i - 1] === ')') {
+      const called = receiver(i - 1);
+      if (called?.kind === 'function') invoke(called, i);
+    }
     if (word === 'use') {
       const stop = words.indexOf(';', i + 1);
       if (stop > i && stop < fn.end) {
@@ -224,8 +277,7 @@ function analyze(fn) {
       scopes.at(-1).set(words[pos], type);
       continue;
     }
-    if (ASSERT_MACRO.test(word) && words[i + 1] === '!') fn.direct = true;
-    if (word === '?' || (['bail', 'ensure'].includes(word) && words[i + 1] === '!')) fn.handlesError = true;
+    if (word === '?') fn.handlesError = true;
     if (!IDENT.test(word)) continue;
     let args = i + 1;
     if (words[args] === '::' && words[args + 1] === '<') args = afterAngles(fn.src, args + 1, fn.end);
@@ -233,13 +285,12 @@ function analyze(fn) {
     const first = nameStart(words, i);
     let called;
     if (words[first - 1] === '.') {
-      if (word === 'expect' || word === 'unwrap') fn.direct = true;
       const type = receiver(first - 2);
       called = type?.kind === 'type' ? type.methods.get(word) : null;
+      if (!called && (word === 'expect' || word === 'unwrap')) fn.direct = true;
     } else called = binding(pathAt(words, first).names);
-    if (called?.kind === 'function') fn.calls.add(called);
-    else if (!called && CHECKER.test(word)) fn.namedChecker = true;
-    if (pairs[args] !== undefined) callResults.set(pairs[args], resultType(called));
+    if (!called && CHECKER.test(word)) fn.namedChecker = true;
+    invoke(called, args);
   }
 }
 
@@ -266,9 +317,36 @@ function prove(unit) {
   for (let i = 0; i < queue.length; i++) for (const caller of queue[i].dependents) mark(caller);
 }
 
-function localItems(fn, unit) {
+function deferredAt(fn, i) {
   const { words, pairs } = fn.src;
+  let mark = i;
+  const isAsync = words[mark] === 'async';
+  if (isAsync) mark++;
+  if (words[mark] === 'move') mark++;
+  const common = { src: fn.src, scope: fn.scope, parent: fn, owner: fn.owner, returns: [], isAsync };
+  if (isAsync && words[mark] === '{' && pairs[mark] !== undefined) {
+    return { ...common, name: '<async block>', block: true, args: i, argsEnd: i, body: mark, end: pairs[mark], last: pairs[mark] };
+  }
+  if (words[mark] !== '||' && words[mark] !== '|') return null;
+  // Distinguish an expression-start closure from the operators in a || b and a | b.
+  if (!['=', '(', '[', '{', ',', '=>', ';', 'return'].includes(words[i - 1])) return null;
+  const argsEnd = words[mark] === '||' ? mark : words.indexOf('|', mark + 1);
+  if (argsEnd < mark || argsEnd >= fn.end) return null;
+  let start = argsEnd + 1;
+  if (words[start] === '->') start = itemEnd(fn.src, start + 1, fn.end);
+  let end = start;
+  const braced = words[start] === '{';
+  if (braced) end = pairs[start];
+  else while (end < fn.end && ![',', ';', ')', ']', '}'].includes(words[end])) end = pairs[end] > end ? pairs[end] + 1 : end + 1;
+  if (end === undefined) return null;
+  return { ...common, name: '<closure>', args: mark, argsEnd, body: braced ? start : argsEnd, end, last: braced ? end : end - 1 };
+}
+
+function localItems(fn, unit) {
+  const { words } = fn.src;
   for (let i = fn.body + 1; i < fn.end; i++) {
+    const macroEnd = opaqueMacroEnd(fn.src, i);
+    if (macroEnd > i) { i = macroEnd; continue; }
     if (words[i] === 'fn') {
       const child = functionAt(fn.src, i, fn.end);
       if (!child) continue;
@@ -277,19 +355,13 @@ function localItems(fn, unit) {
       fn.nested.set(i, child.end);
       register(child, fn.locals, unit);
       i = child.end;
-    } else if ((words[i] === '||' || words[i] === '|') && words[words[i - 1] === 'move' ? i - 2 : i - 1] === '=') {
-      const argsEnd = words[i] === '||' ? i : words.indexOf('|', i + 1);
-      if (argsEnd < i || argsEnd >= fn.end) continue;
-      const start = argsEnd + 1;
-      let end = start;
-      while (end < fn.end && words[end] !== ';') end = pairs[end] > end ? pairs[end] + 1 : end + 1;
-      const braced = words[start] === '{';
-      const child = { src: fn.src, scope: fn.scope, parent: fn, owner: fn.owner, name: '<closure>', returns: [],
-        args: i, argsEnd, body: braced ? start : argsEnd, end: braced ? pairs[start] : end };
+    } else if (['async', 'move', '||', '|'].includes(words[i])) {
+      const child = deferredAt(fn, i);
+      if (!child) continue;
       register(child, new Map(), unit);
       fn.closures.set(i, child);
-      fn.nested.set(i, braced ? child.end : end - 1);
-      i = fn.nested.get(i);
+      fn.nested.set(i, child.last);
+      i = child.last;
     }
   }
 }

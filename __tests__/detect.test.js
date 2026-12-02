@@ -460,6 +460,39 @@ fn empty() { record(); }
     }
   });
 
+  test('Rust credits an assertion when its closure or future runs', () => {
+    const cases = [
+      ['drops_future', 'drop(later());', true],
+      ['drops_argument_closure', 'drop(|| now());', true],
+      ['drops_block', 'drop(async move { now(); });', true],
+      ['prints_source', 'let _ = stringify!(now());', true],
+      ['applies_unknown_macro', 'ignore!(now());', true],
+      ['stores_block', 'let pending = async { now(); }; drop(pending);', true],
+      ['passes_eager_argument', 'drop(now());', false],
+      ['calls_closure', '(|| now())();', false],
+      ['calls_bound_closure', 'let f = || now(); f();', false],
+      ['awaits_function', 'later().await;', false, true],
+      ['awaits_bound_future', 'let pending = later(); pending.await;', false, true],
+      ['awaits_block', 'async { now(); }.await;', false, true],
+      ['awaits_bound_block', 'let pending = async move { now(); }; pending.await;', false, true],
+      ['drops_in_async_test', 'drop(later());', true, true],
+    ];
+    const text = ['use fixture::{now, later};', 'macro_rules! ignore { ($($t:tt)*) => { () }; }'];
+    const expected = [];
+    for (const [name, body, gap, asyncTest] of cases) {
+      if (gap) expected.push(text.length + 1);
+      text.push(asyncTest ? '#[tokio::test]' : '#[test]', `${asyncTest ? 'async ' : ''}fn ${name}() { ${body} }`);
+    }
+    const root = repo({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n',
+      'src/lib.rs': 'pub fn now() { assert!(false); }\npub async fn later() { now(); }\n',
+    }, { 'tests/lazy.rs': text.join('\n') + '\n' });
+    for (const args of [[], ['--scope=repo']]) {
+      const rows = detect(root, ...args).filter((i) => i.check === 'test-cannot-fail' && i.file === 'tests/lazy.rs');
+      expect(rows.map((i) => i.line)).toEqual(expected);
+    }
+  });
+
   test('shell tests that can fail through errexit or a guarded marker are fine', () => {
     const root = repo({ 'README.md': 'x\n' }, {
       'tests/a.sh': '#!/bin/bash -e\nrun_thing\necho PASS\n',

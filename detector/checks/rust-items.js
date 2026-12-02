@@ -80,7 +80,9 @@ function functionAt(src, i, end) {
   const body = itemEnd(src, pairs[args] + 1, end);
   if (words[body] !== '{' || pairs[body] === undefined) return null;
   const returns = words[pairs[args] + 1] === '->' ? typeAt(words, pairs[args] + 2) : [];
-  return { src, name: words[i + 1], line: lines[i], args, body, end: pairs[body], returns };
+  let qualifier = i - 1;
+  while (words[qualifier] === 'unsafe' || words[qualifier] === 'extern' || words[qualifier]?.startsWith('"')) qualifier--;
+  return { src, name: words[i + 1], line: lines[i], args, body, end: pairs[body], returns, isAsync: words[qualifier] === 'async' };
 }
 
 // Flatten imports such as crate::outer::{self, Type as Local, inner::{one, two}}.

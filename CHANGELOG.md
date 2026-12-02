@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- Recognize Rust integration tests that assert through helpers defined elsewhere in the same crate. Non-asserting helpers still produce a `test-cannot-fail` finding.
+- `test-cannot-fail` follows Rust assertions through calls to helpers elsewhere in the same crate, invoked closures and awaited futures. A test that only drops the future or closure still gets a finding.
 - The detector excludes symlinked paths before every check, including agnix, and lists them under `skipped`. Neither internal nor external link targets are read; revision blobs, worktree files, parent directories and `.deslop.json` are covered. Confirmation preserves skipped-check notices and detector errors in fallback, dry-run and configuration-error output.
 - Confirmation reads Tower Crane `ladder.small` and inherits its default `harness`. A configured but unusable rung fails explicitly. Legacy `roles` files are refused.
 - A program that exits before reading all its input (a failing `git cat-file --batch-check`) is reported with its exit status, not as a broken pipe it could not run.
